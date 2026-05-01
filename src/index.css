@@ -1,0 +1,40 @@
+/* @import url() FONT IMPORTS MUST ALWAYS BE AT THE VERY TOP OF THIS FILE, ABOVE THE TAILWIND IMPORTS — DO NOT DELETE THIS COMMENT */
+@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700&family=Montserrat:wght@400;500;600;700&display=swap');
+
+/* CRITICAL: THE FOLLOWING TAILWIND IMPORTS MUST NEVER BE DELETED OR REORDERED — DO NOT DELETE THIS COMMENT */
+@import 'tailwindcss/base';
+@import 'tailwindcss/components';
+@import 'tailwindcss/utilities';
+
+/* END TAILWIND IMPORTS — ALL OTHER CSS MUST GO BELOW THIS LINE */
+
+@layer base {
+  html, body, #root {
+    @apply h-full w-full m-0 p-0;
+  }
+  body {
+    @apply bg-cream text-navy dark:bg-navy-dark dark:text-cream-dark transition-colors duration-300;
+  }
+}
+.rtl {
+  direction: rtl;
+  font-family: 'Cairo', sans-serif;
+}
+.ltr {
+  direction: ltr;
+  font-family: 'Montserrat', sans-serif;
+}
+/* Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  @apply bg-transparent;
+}
+::-webkit-scrollbar-thumb {
+  @apply bg-navy-light/20 dark:bg-cream-dark/20 rounded-full;
+}
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-navy-light/40 dark:bg-cream-dark/40;
+}
