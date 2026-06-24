@@ -1,22 +1,15 @@
 const express = require('express');
 const router = express.Router();
-const db = require('../db');
-const {
-    generateWorkflow,
-    updateCompanyStatus
-} = require('../services/workflow.service');
+const prisma = require('../../prisma/prisma');
+const { generateWorkflow, updateCompanyStatus } = require('../services/workflow.service');
 const authMiddleware = require('../middleware/authMiddleware');
 const upload = require("../middleware/upload");
 
 // ─── MIDDLEWARE: employee or admin only ───────────────────────────────────────
 function employeeOrAdmin(req, res, next) {
-
   console.log('ROLE =', req.user.role);
 
-  if (
-    req.user.role !== 'EMPLOYEE' &&
-    req.user.role !== 'ADMIN'
-  ) {
+  if (req.user.role !== 'EMPLOYEE' && req.user.role !== 'ADMIN') {
     return res.status(403).json({
       success: false,
       message: 'Access denied'
@@ -28,1467 +21,1063 @@ function employeeOrAdmin(req, res, next) {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DASHBOARD STATS
-// Fix: was using c.name — actual column is c.company_name
 // ─────────────────────────────────────────────────────────────────────────────
+router.get('/dashboard/stats', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    console.log('USER:', req.user);
+    const employeeId = req.user.id;
+    const isAdmin = req.user.role === 'ADMIN';
 
-router.get('/dashboard/stats', authMiddleware, employeeOrAdmin, (req, res) => {
-  console.log('USER:', req.user);
-  const employeeId = req.user.id;
-  const isAdmin = req.user.role === 'ADMIN';
+    const companies = await prisma.company.findMany({
+      where: isAdmin ? {} : { assigned_employee_id: employeeId },
+      select: {
+        id: true,
+        status: true,
+        name: true,
+        assigned_employee_id: true
+      }
+    });
 
-  const whereClause = isAdmin ? '' : 'WHERE c.assigned_employee_id = ?';
-  const params = isAdmin ? [] : [employeeId];
+    const total = companies.length;
+    const pending = companies.filter(c => ['UNDER_REVIEW', 'SUBMITTED'].includes(c.status)).length;
+    const approved = companies.filter(c => c.status === 'APPROVED').length;
+    const rejected = companies.filter(c => c.status === 'REJECTED').length;
+    const needsCompletion = companies.filter(c => c.status === 'NEEDS_COMPLETION').length;
+    const activeCompanies = companies.filter(c => c.status !== 'REJECTED').length;
 
-  db.all(
-    `SELECT c.id, c.status, c.name, c.assigned_employee_id
-     FROM companies c
-     ${whereClause}`,
-    params,
-    (err, companies) => {
-      if (err) return res.status(500).json({ success: false, message: 'DB error', error: err.message });
+    const stageStats = await prisma.stage.findMany({
+      where: { is_active: 1 },
+      orderBy: { stage_order: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        name_ar: true,
+        _count: {
+          select: {
+            companyStages: {
+              where: { status: 'IN_PROGRESS' }
+            }
+          }
+        }
+      }
+    });
 
-      const total = companies.length;
-      const pending = companies.filter(c => ['UNDER_REVIEW', 'SUBMITTED'].includes(c.status)).length;
-      const approved = companies.filter(c => c.status === 'APPROVED').length;
-      const rejected = companies.filter(c => c.status === 'REJECTED').length;
-      const needsCompletion = companies.filter(c => c.status === 'NEEDS_COMPLETION').length;
-      const activeCompanies = companies.filter(
-  c => c.status !== 'REJECTED'
-).length;
-
-db.all(
-  `
-SELECT
-  s.id,
-  s.name,
-  s.name_ar,
-  COUNT(cs.company_id) as total
-FROM stages s
-LEFT JOIN company_stages cs
-  ON s.id = cs.stage_id
-  AND cs.status = 'IN_PROGRESS'
-GROUP BY s.id
-ORDER BY s.stage_order
-  `,
-  [],
-  (err, stageStats) => {
-
-    if (err) {
-      return res.status(500).json({
-        success: false
-      });
-    }
+    const formattedStageStats = stageStats.map(s => ({
+      id: s.id,
+      name: s.name,
+      name_ar: s.name_ar,
+      total: s._count.companyStages
+    }));
 
     res.json({
       success: true,
-stats: {
-  total,
-  pending,
-  approved,
-  rejected,
-  needsCompletion,
-  activeCompanies
-},
-      stageStats
+      stats: {
+        total,
+        pending,
+        approved,
+        rejected,
+        needsCompletion,
+        activeCompanies
+      },
+      stageStats: formattedStageStats
     });
 
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error', error: error.message });
   }
-);
-    }
-  );
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REQUESTS LIST
-// Fix: was selecting c.name — actual column is c.company_name
-// Fix: search was filtering on c.name — must be c.company_name
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/requests', authMiddleware, employeeOrAdmin, (req, res) => {
-  const { status, search } = req.query;
-  const employeeId = req.user.id;
-  const isAdmin = req.user.role === 'ADMIN';
+router.get('/requests', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const { status, search } = req.query;
+    const employeeId = req.user.id;
+    const isAdmin = req.user.role === 'ADMIN';
 
-let query = `
-  SELECT
-    c.id,
-    c.name AS company_name,
-    c.status,
-    c.created_at,
-    c.assigned_employee_id,
-    u.name AS assigned_employee_name,
-    s.name_en AS sector_name,
-    s.name_ar AS sector_name_ar,
+    const companies = await prisma.company.findMany({
+      where: {
+        ...(isAdmin ? {} : { assigned_employee_id: employeeId }),
+        ...(status ? { status } : {}),
+        ...(search ? {
+          OR: [
+            { name: { contains: search, mode: 'insensitive' } },
+            { id: { equals: isNaN(parseInt(search)) ? undefined : parseInt(search) } }
+          ]
+        } : {})
+      },
+      orderBy: { created_at: 'desc' },
+      include: {
+        assigned_employee: {
+          select: { name: true }
+        },
+        sector: {
+          select: { name_en: true, name_ar: true }
+        },
+        companyStages: {
+          where: { status: 'IN_PROGRESS' },
+          take: 1,
+          include: {
+            stage: {
+              select: { name: true, name_ar: true }
+            }
+          }
+        }
+      }
+    });
 
-    (
-      SELECT st2.name
-      FROM company_stages cs2
-      JOIN stages st2
-        ON cs2.stage_id = st2.id
-      WHERE cs2.company_id = c.id
-        AND cs2.status = 'IN_PROGRESS'
-      LIMIT 1
-    ) AS current_stage_name,
+    const requests = companies.map(c => ({
+      id: c.id,
+      company_name: c.name,
+      status: c.status,
+      created_at: c.created_at,
+      assigned_employee_id: c.assigned_employee_id,
+      assigned_employee_name: c.assigned_employee?.name,
+      sector_name: c.sector?.name_en,
+      sector_name_ar: c.sector?.name_ar,
+      current_stage_name: c.companyStages[0]?.stage?.name,
+      current_stage_name_ar: c.companyStages[0]?.stage?.name_ar
+    }));
 
-    (
-      SELECT st2.name_ar
-      FROM company_stages cs2
-      JOIN stages st2
-        ON cs2.stage_id = st2.id
-      WHERE cs2.company_id = c.id
-        AND cs2.status = 'IN_PROGRESS'
-      LIMIT 1
-    ) AS current_stage_name_ar
+    res.json({ success: true, requests });
 
-  FROM companies c
-  LEFT JOIN users u
-    ON c.assigned_employee_id = u.id
-  LEFT JOIN sectors s
-    ON c.sector_id = s.id
-  WHERE 1 = 1
-`;
-
-  const params = [];
-
-  if (!isAdmin) {
-    query += ' AND c.assigned_employee_id = ?';
-    params.push(employeeId);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error', error: error.message });
   }
-
-  if (status) {
-    query += ' AND c.status = ?';
-    params.push(status);
-  }
-
-  if (search) {
-    // c.name is the real DB column name; the SELECT aliases it as company_name
-    query += ' AND (c.name LIKE ? OR CAST(c.id AS TEXT) LIKE ?)';
-    params.push(`%${search}%`, `%${search}%`);
-  }
-
-  query += ' ORDER BY c.created_at DESC';
-
-  db.all(query, params, (err, rows) => {
-    if (err) return res.status(500).json({ success: false, message: 'DB error', error: err.message });
-    res.json({ success: true, requests: rows });
-  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REQUEST DETAILS
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/requests/:id', authMiddleware, employeeOrAdmin, (req, res) => {
-  const { id } = req.params;
+router.get('/requests/:id', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  db.get(
-    `SELECT c.*, s.name_en AS sector_name, u.name AS assigned_employee_name
-     FROM companies c
-     LEFT JOIN sectors s ON c.sector_id = s.id
-     LEFT JOIN users u ON c.assigned_employee_id = u.id
-     WHERE c.id = ?`,
-    [id],
-    (err, company) => {
-      if (err) return res.status(500).json({ success: false, message: 'DB error' });
-      if (!company) return res.status(404).json({ success: false, message: 'Company not found' });
+    const company = await prisma.company.findUnique({
+      where: { id: companyId },
+      include: {
+        sector: { select: { name_en: true } },
+        assigned_employee: { select: { name: true } }
+      }
+    });
 
-      db.all(
-        `SELECT
-  cs.*,
-  st.name AS stage_name,
-  st.name_ar AS stage_name_ar,
-  st.stage_order
-         FROM company_stages cs
-         JOIN stages st ON cs.stage_id = st.id
-         WHERE cs.company_id = ?
-         ORDER BY st.stage_order ASC`,
-        [id],
-        (err, stages) => {
-          if (err) return res.status(500).json({ success: false, message: 'DB error' });
-
-          db.all(
-            `SELECT
-  ct.*,
-  t.title AS task_title,
-  t.title_ar AS task_title_ar,
-  t.task_type
-FROM company_tasks ct
-JOIN tasks t
-ON ct.task_id = t.id
-WHERE ct.company_id = ?`,
-            [id],
-            (err, tasks) => {
-              if (err) return res.status(500).json({ success: false, message: 'DB error' });
-
-              const taskIds = tasks.map(t => t.id);
-              if (taskIds.length === 0) {
-                return res.json({ success: true, company, stages, tasks, documents: [] });
-              }
-
-              db.all(
-                `SELECT td.*, ct.company_id,
-                        t.title AS task_title,
-                        st.name AS stage_name
-                 FROM task_documents td
-                 JOIN company_tasks ct ON td.company_task_id = ct.id
-                 JOIN tasks t ON ct.task_id = t.id
-                 JOIN company_stages cs ON ct.company_stage_id = cs.id
-                 JOIN stages st ON cs.stage_id = st.id
-                 WHERE td.company_task_id IN (${taskIds.map(() => '?').join(',')})`,
-                taskIds,
-                (err, documents) => {
-                  if (err) return res.status(500).json({ success: false, message: 'DB error' });
-                  res.json({ success: true, company, stages, tasks, documents });
-                }
-              );
-            }
-          );
-        }
-      );
+    if (!company) {
+      return res.status(404).json({ success: false, message: 'Company not found' });
     }
-  );
+
+    const stages = await prisma.companyStage.findMany({
+      where: { company_id: companyId },
+      orderBy: { stage: { stage_order: 'asc' } },
+      include: {
+        stage: {
+          select: {
+            name: true,
+            name_ar: true,
+            stage_order: true
+          }
+        }
+      }
+    });
+
+    const tasks = await prisma.companyTask.findMany({
+      where: { company_id: companyId },
+      include: {
+        task: {
+          select: {
+            title: true,
+            title_ar: true,
+            task_type: true
+          }
+        }
+      }
+    });
+
+    const taskIds = tasks.map(t => t.id);
+
+    const documents = taskIds.length > 0
+      ? await prisma.taskDocument.findMany({
+          where: { company_task_id: { in: taskIds } },
+          include: {
+            companyTask: {
+              include: {
+                task: { select: { title: true } },
+                companyStage: {
+                  include: {
+                    stage: { select: { name: true } }
+                  }
+                }
+              }
+            }
+          }
+        })
+      : [];
+
+    const formattedDocuments = documents.map(d => ({
+      id: d.id,
+      file_name: d.file_name,
+      file_url: d.file_url,
+      status: d.status,
+      uploaded_at: d.uploaded_at,
+      rejection_reason: d.rejection_reason,
+      company_task_id: d.company_task_id,
+      company_id: d.companyTask?.company_id,
+      task_title: d.companyTask?.task?.title,
+      stage_name: d.companyTask?.companyStage?.stage?.name
+    }));
+
+    res.json({
+      success: true,
+      company,
+      stages,
+      tasks,
+      documents: formattedDocuments
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // APPROVE REQUEST
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/requests/:id/approve', authMiddleware, employeeOrAdmin, (req, res) => {
-  const { id } = req.params;
+router.put('/requests/:id/approve', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  // S-04: verify the requesting employee is assigned to this company (admins bypass)
-  const verifyOwnership = (callback) => {
-    if (req.user.role === 'ADMIN') return callback();
-    db.get(
-      `SELECT assigned_employee_id FROM companies WHERE id = ?`,
-      [id],
-      (err, row) => {
-        if (err) return res.status(500).json({ success: false, message: 'DB error' });
-        if (!row) return res.status(404).json({ success: false, message: 'Company not found' });
-        if (row.assigned_employee_id !== req.user.id) {
-          return res.status(403).json({ success: false, message: 'Not assigned to this company' });
-        }
-        callback();
-      }
-    );
-  };
+    // S-04: verify ownership
+    if (req.user.role !== 'ADMIN') {
+      const company = await prisma.company.findUnique({
+        where: { id: companyId },
+        select: { assigned_employee_id: true }
+      });
 
-  verifyOwnership(() => {
-  // تحديث الشركة
-  db.run(
-   `UPDATE companies
-    SET status = 'APPROVED'
-     WHERE id = ? ` ,
-    [id],
-    function (err) {
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          message: 'DB error'
-        });
+      if (!company) {
+        return res.status(404).json({ success: false, message: 'Company not found' });
       }
 
-      // تحديث التاسكات
-      db.run(
-        `UPDATE company_tasks
-         SET status = 'COMPLETED',
-             completed_at = CURRENT_TIMESTAMP
-         WHERE company_id = ?`,
-        [id],
-        function (err2) {
-
-          if (err2) {
-            return res.status(500).json({
-              success: false,
-              message: 'Task update failed'
-            });
-          }
-
-          // تحديث الستيج
-          db.run(
-            `UPDATE company_stages
-             SET status = 'COMPLETED',
-                 completed_at = CURRENT_TIMESTAMP
-             WHERE company_id = ?`,
-            [id],
-            function (err3) {
-
-              if (err3) {
-                return res.status(500).json({
-                  success: false,
-                  message: 'Stage update failed'
-                });
-              }
-
-              // إشعار — CLIENT role only to avoid notifying employees linked to the same company
-              db.run(
-                `INSERT INTO notifications
-                 (user_id, message, type, related_company_id)
-                 SELECT u.id,
-                        'requestApprovedDesc',
-                        'REQUEST_APPROVED',
-                        ?
-                 FROM users u
-                 WHERE u.company_id = ?
-                   AND u.role = 'CLIENT'`,
-                [id, id],
-                () => {}
-              );
-
-              res.json({
-                success: true,
-                message: 'Request approved'
-              });
-            }
-          );
-        }
-      );
+      if (company.assigned_employee_id !== req.user.id) {
+        return res.status(403).json({ success: false, message: 'Not assigned to this company' });
+      }
     }
-  );
-  }); // end verifyOwnership
+
+    // تحديث الشركة
+    await prisma.company.update({
+      where: { id: companyId },
+      data: { status: 'APPROVED' }
+    });
+
+    // تحديث التاسكات
+    await prisma.companyTask.updateMany({
+      where: { company_id: companyId },
+      data: {
+        status: 'COMPLETED',
+        completed_at: new Date()
+      }
+    });
+
+    // تحديث الستيج
+    await prisma.companyStage.updateMany({
+      where: { company_id: companyId },
+      data: {
+        status: 'COMPLETED',
+        completed_at: new Date()
+      }
+    });
+
+    // إشعار — CLIENT role only
+    await prisma.notification.createMany({
+      data: await prisma.user.findMany({
+        where: {
+          company_id: companyId,
+          role: 'CLIENT'
+        },
+        select: { id: true }
+      }).then(users => users.map(u => ({
+        user_id: u.id,
+        message: 'requestApprovedDesc',
+        type: 'REQUEST_APPROVED',
+        related_company_id: companyId
+      })))
+    });
+
+    res.json({
+      success: true,
+      message: 'Request approved'
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REJECT REQUEST
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/requests/:id/reject', authMiddleware, employeeOrAdmin, (req, res) => {
-  const { id } = req.params;
+router.put('/requests/:id/reject', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  // S-04: verify the requesting employee is assigned to this company (admins bypass)
-  const verifyOwnership = (callback) => {
-    if (req.user.role === 'ADMIN') return callback();
-    db.get(
-      `SELECT assigned_employee_id FROM companies WHERE id = ?`,
-      [id],
-      (err, row) => {
-        if (err) return res.status(500).json({ success: false, message: 'DB error' });
-        if (!row) return res.status(404).json({ success: false, message: 'Company not found' });
-        if (row.assigned_employee_id !== req.user.id) {
-          return res.status(403).json({ success: false, message: 'Not assigned to this company' });
-        }
-        callback();
+    // S-04: verify ownership
+    if (req.user.role !== 'ADMIN') {
+      const company = await prisma.company.findUnique({
+        where: { id: companyId },
+        select: { assigned_employee_id: true }
+      });
+
+      if (!company) {
+        return res.status(404).json({ success: false, message: 'Company not found' });
       }
-    );
-  };
 
-  verifyOwnership(() => {
-  db.run(
-    `UPDATE companies SET status = 'NEEDS_COMPLETION' WHERE id = ?`,
-    [id],
-    function (err) {
-      if (err) return res.status(500).json({ success: false, message: 'DB error' });
-
-      // CLIENT role only to avoid notifying employees linked to the same company
-      db.run(
-        `INSERT INTO notifications (user_id, message, type, related_company_id)
-         SELECT u.id, 'Your request requires additional information. Please complete the required details and resubmit.', 'RESUBMISSION_REQUESTED', ?
-         FROM users u WHERE u.company_id = ? AND u.role = 'CLIENT'`,
-        [id, id],
-        () => {}
-      );
-
-      res.json({ success: true, message: 'Request rejected' });
+      if (company.assigned_employee_id !== req.user.id) {
+        return res.status(403).json({ success: false, message: 'Not assigned to this company' });
+      }
     }
-  );
-  }); // end verifyOwnership
+
+    await prisma.company.update({
+      where: { id: companyId },
+      data: { status: 'NEEDS_COMPLETION' }
+    });
+
+    // إشعار CLIENT
+    await prisma.notification.createMany({
+      data: await prisma.user.findMany({
+        where: {
+          company_id: companyId,
+          role: 'CLIENT'
+        },
+        select: { id: true }
+      }).then(users => users.map(u => ({
+        user_id: u.id,
+        message: 'Your request requires additional information. Please complete the required details and resubmit.',
+        type: 'RESUBMISSION_REQUESTED',
+        related_company_id: companyId
+      })))
+    });
+
+    res.json({ success: true, message: 'Request rejected' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REQUEST RESUBMISSION
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/requests/:id/resubmit', authMiddleware, employeeOrAdmin, (req, res) => {
-  const { id } = req.params;
+router.put('/requests/:id/resubmit', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  // S-04: verify the requesting employee is assigned to this company (admins bypass)
-  const verifyOwnership = (callback) => {
-    if (req.user.role === 'ADMIN') return callback();
-    db.get(
-      `SELECT assigned_employee_id FROM companies WHERE id = ?`,
-      [id],
-      (err, row) => {
-        if (err) return res.status(500).json({ success: false, message: 'DB error' });
-        if (!row) return res.status(404).json({ success: false, message: 'Company not found' });
-        if (row.assigned_employee_id !== req.user.id) {
-          return res.status(403).json({ success: false, message: 'Not assigned to this company' });
-        }
-        callback();
+    // S-04: verify ownership
+    if (req.user.role !== 'ADMIN') {
+      const company = await prisma.company.findUnique({
+        where: { id: companyId },
+        select: { assigned_employee_id: true }
+      });
+
+      if (!company) {
+        return res.status(404).json({ success: false, message: 'Company not found' });
       }
-    );
-  };
 
-  verifyOwnership(() => {
-  db.run(
-    `UPDATE companies SET status = 'NEEDS_COMPLETION' WHERE id = ?`,
-    [id],
-    function (err) {
-      if (err) return res.status(500).json({ success: false, message: 'DB error' });
-
-      // CLIENT role only to avoid notifying employees linked to the same company
-      db.run(
-        `INSERT INTO notifications (user_id, message, type, related_company_id)
-         SELECT u.id, 'Please re-submit the required documents.', 'RESUBMISSION_REQUESTED', ?
-         FROM users u WHERE u.company_id = ? AND u.role = 'CLIENT'`,
-        [id, id],
-        () => {}
-      );
-
-      res.json({ success: true, message: 'Resubmission requested' });
+      if (company.assigned_employee_id !== req.user.id) {
+        return res.status(403).json({ success: false, message: 'Not assigned to this company' });
+      }
     }
-  );
-  }); // end verifyOwnership
+
+    await prisma.company.update({
+      where: { id: companyId },
+      data: { status: 'NEEDS_COMPLETION' }
+    });
+
+    // إشعار CLIENT
+    await prisma.notification.createMany({
+      data: await prisma.user.findMany({
+        where: {
+          company_id: companyId,
+          role: 'CLIENT'
+        },
+        select: { id: true }
+      }).then(users => users.map(u => ({
+        user_id: u.id,
+        message: 'Please re-submit the required documents.',
+        type: 'RESUBMISSION_REQUESTED',
+        related_company_id: companyId
+      })))
+    });
+
+    res.json({ success: true, message: 'Resubmission requested' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // DOCUMENTS LIST
-// Fix: was selecting c.name AS company_name — must use c.company_name
-// Fix: search was using c.name — must be c.company_name
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/documents', authMiddleware, employeeOrAdmin, (req, res) => {
-  const { status, search } = req.query;
-  const employeeId = req.user.id;
-  const isAdmin = req.user.role === 'ADMIN';
+router.get('/documents', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const { status, search } = req.query;
+    const employeeId = req.user.id;
+    const isAdmin = req.user.role === 'ADMIN';
 
-  let query = `
-    SELECT
-      td.id,
-      td.file_name,
-      td.file_url,
-      td.status,
-      td.uploaded_at,
-      td.rejection_reason,
-      td.company_task_id,
-      c.name AS company_name,
-      c.id AS company_id,
-      t.title AS task_title,
-      st.name AS stage_name
-    FROM task_documents td
-    JOIN company_tasks ct ON td.company_task_id = ct.id
-    JOIN companies c ON ct.company_id = c.id
-    JOIN tasks t ON ct.task_id = t.id
-    JOIN company_stages cs ON ct.company_stage_id = cs.id
-    JOIN stages st ON cs.stage_id = st.id
-    WHERE 1=1
-  `;
+    const documents = await prisma.taskDocument.findMany({
+      where: {
+        ...(status ? { status } : {}),
+        ...(search ? {
+          OR: [
+            { companyTask: { company: { name: { contains: search, mode: 'insensitive' } } } },
+            { companyTask: { task: { title: { contains: search, mode: 'insensitive' } } } },
+            { file_name: { contains: search, mode: 'insensitive' } }
+          ]
+        } : {}),
+        ...(isAdmin ? {} : {
+          companyTask: {
+            company: { assigned_employee_id: employeeId }
+          }
+        })
+      },
+      orderBy: { uploaded_at: 'desc' },
+      include: {
+        companyTask: {
+          include: {
+            company: { select: { name: true, id: true } },
+            task: { select: { title: true } },
+            companyStage: {
+              include: {
+                stage: { select: { name: true } }
+              }
+            }
+          }
+        }
+      }
+    });
 
-  const params = [];
+    const formattedDocs = documents.map(d => ({
+      id: d.id,
+      file_name: d.file_name,
+      file_url: d.file_url,
+      status: d.status,
+      uploaded_at: d.uploaded_at,
+      rejection_reason: d.rejection_reason,
+      company_task_id: d.company_task_id,
+      company_name: d.companyTask?.company?.name,
+      company_id: d.companyTask?.company?.id,
+      task_title: d.companyTask?.task?.title,
+      stage_name: d.companyTask?.companyStage?.stage?.name
+    }));
 
-  if (!isAdmin) {
-    query += ' AND c.assigned_employee_id = ?';
-    params.push(employeeId);
+    res.json({ success: true, documents: formattedDocs });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error', error: error.message });
   }
-
-  if (status) {
-    query += ' AND td.status = ?';
-    params.push(status);
-  }
-
-  if (search) {
-    // c.name is the real DB column; the SELECT aliases it as company_name
-    query += ' AND (c.name LIKE ? OR t.title LIKE ? OR td.file_name LIKE ?)';
-    params.push(`%${search}%`, `%${search}%`, `%${search}%`);
-  }
-
-  query += ' ORDER BY td.uploaded_at DESC';
-
-  db.all(query, params, (err, rows) => {
-    if (err) return res.status(500).json({ success: false, message: 'DB error', error: err.message });
-    res.json({ success: true, documents: rows });
-  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // APPROVE DOCUMENT
 // ─────────────────────────────────────────────────────────────────────────────
-router.put(
-  '/documents/:id/approve',
-  authMiddleware,
-  employeeOrAdmin,
-  (req, res) => {
+router.put('/documents/:id/approve', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const docId = parseInt(req.params.id);
 
-    const { id } = req.params;
-
-    db.get(
-      `
-      SELECT status
-      FROM task_documents
-      WHERE id = ?
-      `,
-      [id],
-      (err, docStatus) => {
-
-        if (err) {
-          return res.status(500).json({
-            success: false,
-            message: "DB error"
-          });
-        }
-
-        if (
-          docStatus &&
-          (
-            docStatus.status === "APPROVED" ||
-            docStatus.status === "NEEDS_RESUBMISSION"
-          )
-        ) {
-          return res.status(400).json({
-            success: false,
-            message: "Document has already been reviewed."
-          });
-        }
-
-        db.run(
-          `
-          UPDATE task_documents
-          SET
-            status = 'APPROVED',
-            reviewed_by = ?,
-            reviewed_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-          `,
-          [req.user.id, id],
-          function (err) {
-
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          message: 'DB error'
-        });
-      }
-
-      db.get(
-        `
-SELECT
-  td.company_task_id,
-  ct.company_id
-FROM task_documents td
-JOIN company_tasks ct
-  ON td.company_task_id = ct.id
-WHERE td.id = ?
-        `,
-        [id],
-        (err2, doc) => {
-console.log('DOC ID =', id);
-console.log(
-  'COMPANY TASK ID =',
-  doc?.company_task_id
-);          if (err2 || !doc) {
-            return res.json({
-              success: true,
-              message: 'Document approved'
-            });
-          }
-
-db.get(
-  `
-  SELECT COUNT(*) AS uploadedCount
-  FROM task_documents
-  WHERE company_task_id = ?
-  AND status = 'APPROVED'
-  `,
-  [doc.company_task_id],
-  (err3, approvedResult) => {
-
-    console.log('UPDATED TASK =', doc.company_task_id);
-    console.log('CHANGES =', this.changes);
-    console.log('ERROR =', err3);
-
-    db.get(
-  `
-SELECT
-  ct.company_stage_id,
-  ct.task_id,
-  t.task_type
-FROM company_tasks ct
-JOIN tasks t
-  ON ct.task_id = t.id
-WHERE ct.id = ?
-  `,
-  [doc.company_task_id],
-  (err4, taskRow) => {
-
-    if (!taskRow) {
-      return res.json({
-        success: true,
-        message: 'Document approved'
-      });
-    }
-// إذا كان File -> يكفي أول ملف
-if (taskRow.task_type === "file") {
-
-  db.run(
-    `
-    UPDATE company_tasks
-    SET status = 'COMPLETED'
-    WHERE id = ?
-    `,
-    [doc.company_task_id]
-  );
-db.get(
-  `
-  SELECT name
-  FROM companies
-  WHERE id = ?
-  `,
-  [doc.company_id],
-  (errName, company) => {
-
-    const companyName =
-      company?.name || "Unknown Company";
-
-    db.run(
-      `
-      INSERT INTO notifications (
-        user_id,
-        message,
-        type,
-        related_company_id
-      )
-      SELECT
-        u.id,
-        ?,
-        'DOCUMENT_APPROVED',
-        ?
-      FROM users u
-      WHERE u.company_id = ?
-        AND u.role = 'CLIENT'
-      `,
-      [
-        `Company "${companyName}" uploaded documents.`,
-        doc.company_id,
-        doc.company_id
-      ]
-    );
-
-  }
-);
-} else {
-
-  // في حالة License:
-  // إذا تم اعتماد جميع الملفات، لا نكمل التاسك.
-  // نتركه UNDER_REVIEW إلى أن يرفع الأدمن الترخيص النهائي.
-  db.get(
-    `
-    SELECT COUNT(*) AS requiredCount
-    FROM task_required_documents
-    WHERE task_id = ?
-    `,
-    [taskRow.task_id],
-    (errReq, requiredResult) => {
-
-      if (
-        approvedResult.uploadedCount >=
-        requiredResult.requiredCount
-      ) {
-
-        console.log(
-          "All required documents approved. Waiting for final license upload."
-        );
-
-      }
-
-    }
-  );
-
-}
-
-    db.get(
-      `
-      SELECT COUNT(*) AS remaining
-      FROM company_tasks
-      WHERE company_stage_id = ?
-      AND status != 'COMPLETED'
-      `,
-      [taskRow.company_stage_id],
-      (err5, result) => {
-
-        if (result.remaining > 0) {
-          
-          return res.json({
-            success: true,
-            message: 'Document approved'
-          });
-        }
-
-db.run(
-  `
-  UPDATE company_stages
-  SET status = 'COMPLETED'
-  WHERE id = ?
-  `,
-  [taskRow.company_stage_id],
-  function () {
-
-    db.get(
-      `
-      SELECT company_id, stage_id
-      FROM company_stages
-      WHERE id = ?
-      `,
-      [taskRow.company_stage_id],
-      (err6, currentStage) => {
-
-        if (!currentStage) {
-          return res.json({
-            success: true,
-            message: 'Document approved'
-          });
-        }
-
-        db.get(
-          `
-          SELECT cs.id
-FROM company_stages cs
-JOIN stages s
-ON cs.stage_id = s.id
-WHERE cs.company_id = ?
-AND s.stage_order > (
-  SELECT s2.stage_order
-  FROM company_stages cs2
-  JOIN stages s2
-  ON cs2.stage_id = s2.id
-  WHERE cs2.id = ?
-)
-ORDER BY s.stage_order
-LIMIT 1
-          `,
-         [
-  currentStage.company_id,
-  taskRow.company_stage_id
-],
-          (err7, nextStage) => {
-
-if (!nextStage) {
-
-   updateCompanyStatus(
-    currentStage.company_id
-  );
-
-  return res.json({
-    success: true,
-    message: 'Document approved'
-  });
-
-}
-
-db.run(
-  `
-  UPDATE company_stages
-  SET status = 'IN_PROGRESS'
-  WHERE id = ?
-  `,
-  [nextStage.id],
-  async function () {
-
-     updateCompanyStatus(
-      currentStage.company_id
-    );
-
-    return res.json({
-      success: true,
-      message: 'Document approved'
-    
+    const doc = await prisma.taskDocument.findUnique({
+      where: { id: docId },
+      select: { status: true }
     });
 
-  }
-);
-
-          }
-        );
-
-      }
-    );
-
-  }
-);
-
-      }
-    );
-
-  }
-);
-
-  }
-);
-
-        }
-      );
-
+    if (doc && ['APPROVED', 'NEEDS_RESUBMISSION'].includes(doc.status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Document has already been reviewed.'
+      });
     }
-  );
-});
+
+    await prisma.taskDocument.update({
+      where: { id: docId },
+      data: {
+        status: 'APPROVED',
+        reviewed_by: req.user.id,
+        reviewed_at: new Date()
       }
-    );
+    });
+
+    const docWithRelations = await prisma.taskDocument.findUnique({
+      where: { id: docId },
+      include: {
+        companyTask: {
+          include: {
+            company: { select: { id: true, name: true } },
+            task: { select: { task_type: true } },
+            companyStage: true
+          }
+        }
+      }
+    });
+
+    if (!docWithRelations?.companyTask) {
+      return res.json({ success: true, message: 'Document approved' });
+    }
+
+    const { companyTask } = docWithRelations;
+    const approvedCount = await prisma.taskDocument.count({
+      where: {
+        company_task_id: companyTask.id,
+        status: 'APPROVED'
+      }
+    });
+
+    // إذا كان File -> يكفي أول ملف
+    if (companyTask.task?.task_type === 'file') {
+      await prisma.companyTask.update({
+        where: { id: companyTask.id },
+        data: { status: 'COMPLETED' }
+      });
+
+      const companyName = companyTask.company?.name || 'Unknown Company';
+
+      await prisma.notification.createMany({
+        data: await prisma.user.findMany({
+          where: {
+            company_id: companyTask.company_id,
+            role: 'CLIENT'
+          },
+          select: { id: true }
+        }).then(users => users.map(u => ({
+          user_id: u.id,
+          message: `Company "${companyName}" uploaded documents.`,
+          type: 'DOCUMENT_APPROVED',
+          related_company_id: companyTask.company_id
+        })))
+      });
+    } else {
+      // License: check if all required documents approved
+      const requiredCount = await prisma.taskRequiredDocument.count({
+        where: { task_id: companyTask.task_id }
+      });
+
+      if (approvedCount >= requiredCount) {
+        console.log('All required documents approved. Waiting for final license upload.');
+      }
+    }
+
+    // Check remaining tasks in stage
+    const remainingTasks = await prisma.companyTask.count({
+      where: {
+        company_stage_id: companyTask.company_stage_id,
+        status: { not: 'COMPLETED' }
+      }
+    });
+
+    if (remainingTasks > 0) {
+      return res.json({ success: true, message: 'Document approved' });
+    }
+
+    // Complete stage
+    await prisma.companyStage.update({
+      where: { id: companyTask.company_stage_id },
+      data: { status: 'COMPLETED' }
+    });
+
+    const currentStage = await prisma.companyStage.findUnique({
+      where: { id: companyTask.company_stage_id },
+      select: { company_id: true, stage_id: true }
+    });
+
+    if (!currentStage) {
+      return res.json({ success: true, message: 'Document approved' });
+    }
+
+    const nextStage = await prisma.companyStage.findFirst({
+      where: {
+        company_id: currentStage.company_id,
+        stage: {
+          stage_order: {
+            gt: await prisma.stage.findUnique({
+              where: { id: currentStage.stage_id },
+              select: { stage_order: true }
+            }).then(s => s?.stage_order || 0)
+          }
+        }
+      },
+      include: { stage: true },
+      orderBy: { stage: { stage_order: 'asc' } }
+    });
+
+    if (!nextStage) {
+      updateCompanyStatus(currentStage.company_id);
+      return res.json({ success: true, message: 'Document approved' });
+    }
+
+    await prisma.companyStage.update({
+      where: { id: nextStage.id },
+      data: { status: 'IN_PROGRESS' }
+    });
+
+    updateCompanyStatus(currentStage.company_id);
+
+    res.json({ success: true, message: 'Document approved' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // REJECT DOCUMENT
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/documents/:id/reject', authMiddleware, employeeOrAdmin, (req, res) => {
-  const { id } = req.params;
-  const { reason } = req.body;
+router.put('/documents/:id/reject', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const docId = parseInt(req.params.id);
+    const { reason } = req.body;
 
-  db.run(
-    `UPDATE task_documents SET status = 'REJECTED', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP, rejection_reason = ? WHERE id = ?`,
-    [req.user.id, reason || '', id],
-    function (err) {
-      if (err) return res.status(500).json({ success: false, message: 'DB error' });
-      res.json({ success: true, message: 'Document rejected' });
-    }
-  );
+    await prisma.taskDocument.update({
+      where: { id: docId },
+      data: {
+        status: 'REJECTED',
+        reviewed_by: req.user.id,
+        reviewed_at: new Date(),
+        rejection_reason: reason || ''
+      }
+    });
+
+    res.json({ success: true, message: 'Document rejected' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // REQUEST DOCUMENT RESUBMISSION
 // ─────────────────────────────────────────────────────────────────────────────
-router.put(
-  '/documents/:id/needs-resubmission',
-  authMiddleware,
-  employeeOrAdmin,
-  (req, res) => {
-
-    const { id } = req.params;
+router.put('/documents/:id/needs-resubmission', authMiddleware, employeeOrAdmin, async (req, res) => {
+  try {
+    const docId = parseInt(req.params.id);
     const { reason } = req.body;
 
-    db.run(
-      `
-      UPDATE task_documents
-      SET
-        status = 'NEEDS_RESUBMISSION',
-        reviewed_by = ?,
-        reviewed_at = CURRENT_TIMESTAMP,
-        rejection_reason = ?
-      WHERE id = ?
-      `,
-      [req.user.id, reason || '', id],
-      function (err) {
-
-        if (err) {
-          return res.status(500).json({
-            success: false,
-            message: 'DB error'
-          });
-        }
-
-        db.get(
-          `
-          SELECT
-            ct.company_id,
-            ct.id AS company_task_id
-          FROM task_documents td
-          JOIN company_tasks ct
-            ON td.company_task_id = ct.id
-          WHERE td.id = ?
-          `,
-          [id],
-          (err, row) => {
-
-            if (!row) {
-              return res.json({
-                success: true,
-                message: 'Resubmission requested'
-              });
-            }
-
-            // رجوع التاسك إلى Pending
-            db.run(
-              `
-              UPDATE company_tasks
-              SET status = 'PENDING'
-              WHERE id = ?
-              `,
-              [row.company_task_id]
-            );
-
-            db.run(
-  `
-  UPDATE company_stages
-  SET status = 'IN_PROGRESS'
-  WHERE id = (
-    SELECT company_stage_id
-    FROM company_tasks
-    WHERE id = ?
-  )
-  `,
-  [row.company_task_id]
-);
-
-db.run(
-  `
-  UPDATE companies
-  SET status = 'NEEDS_COMPLETION'
-  WHERE id = ?
-  `,
-  [row.company_id]
-);
-
-// إشعار للعميل
-db.run(
-  `
-  INSERT INTO notifications
-  (
-    user_id,
-    message,
-    type,
-    related_company_id
-  )
-  SELECT
-    u.id,
-    ?,
-    'RESUBMISSION_REQUESTED',
-    ?
-  FROM users u
-  WHERE u.company_id = ?
-    AND u.role = 'CLIENT'
-  `,
-[
-  `resubmissionRequestedDesc|${reason || "Please review the uploaded document."}`,
-    row.company_id,
-    row.company_id,
-  ]
-);
-
-            return res.json({
-              success: true,
-              message: 'Resubmission requested'
-            });
-
-          }
-        );
-
+    await prisma.taskDocument.update({
+      where: { id: docId },
+      data: {
+        status: 'NEEDS_RESUBMISSION',
+        reviewed_by: req.user.id,
+        reviewed_at: new Date(),
+        rejection_reason: reason || ''
       }
-    );
+    });
 
+    const row = await prisma.taskDocument.findUnique({
+      where: { id: docId },
+      include: {
+        companyTask: {
+          select: {
+            company_id: true,
+            id: true,
+            company_stage_id: true
+          }
+        }
+      }
+    });
+
+    if (!row?.companyTask) {
+      return res.json({ success: true, message: 'Resubmission requested' });
+    }
+
+    // رجوع التاسك إلى Pending
+    await prisma.companyTask.update({
+      where: { id: row.companyTask.id },
+      data: { status: 'PENDING' }
+    });
+
+    await prisma.companyStage.update({
+      where: { id: row.companyTask.company_stage_id },
+      data: { status: 'IN_PROGRESS' }
+    });
+
+    await prisma.company.update({
+      where: { id: row.companyTask.company_id },
+      data: { status: 'NEEDS_COMPLETION' }
+    });
+
+    // إشعار للعميل
+    await prisma.notification.createMany({
+      data: await prisma.user.findMany({
+        where: {
+          company_id: row.companyTask.company_id,
+          role: 'CLIENT'
+        },
+        select: { id: true }
+      }).then(users => users.map(u => ({
+        user_id: u.id,
+        message: `resubmissionRequestedDesc|${reason || 'Please review the uploaded document.'}`,
+        type: 'RESUBMISSION_REQUESTED',
+        related_company_id: row.companyTask.company_id
+      })))
+    });
+
+    res.json({ success: true, message: 'Resubmission requested' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
   }
-);
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MARK ALL NOTIFICATIONS READ
-// IMPORTANT: This MUST come BEFORE /:id/read to avoid Express matching
-//            "read-all" as an id param
-// Fix: was placed after /:id/read — caused route collision
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/notifications/read-all', authMiddleware, (req, res) => {
-  db.run(
-    `UPDATE notifications SET is_read = 1 WHERE user_id = ?`,
-    [req.user.id],
-    function (err) {
-      if (err) return res.status(500).json({ success: false, message: 'DB error' });
-      res.json({ success: true });
-    }
-  );
+router.put('/notifications/read-all', authMiddleware, async (req, res) => {
+  try {
+    await prisma.notification.updateMany({
+      where: { user_id: req.user.id },
+      data: { is_read: 1 }
+    });
+
+    res.json({ success: true });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // NOTIFICATIONS LIST
-// Fix: was selecting c.name — actual column is c.company_name
 // ─────────────────────────────────────────────────────────────────────────────
-router.get('/notifications', authMiddleware, (req, res) => {
-  db.all(
-    `SELECT n.*, c.name AS company_name
-     FROM notifications n
-     LEFT JOIN companies c ON n.related_company_id = c.id
-     WHERE n.user_id = ?
-     ORDER BY n.created_at DESC
-     LIMIT 50`,
-    [req.user.id],
-    (err, rows) => {
-      console.log('NOTIFICATIONS:' , rows);
-      if (err) 
-        return res.status(500).json({
-       success: false, 
-       message: 'DB error' });
-      res.json({ 
-        success: true,
-         notifications: rows });
-    }
-  );
+router.get('/notifications', authMiddleware, async (req, res) => {
+  try {
+    const notifications = await prisma.notification.findMany({
+      where: { user_id: req.user.id },
+      orderBy: { created_at: 'desc' },
+      take: 50,
+      include: {
+        related_company: {
+          select: { name: true }
+        }
+      }
+    });
+
+    const formattedNotifications = notifications.map(n => ({
+      ...n,
+      company_name: n.related_company?.name
+    }));
+
+    console.log('NOTIFICATIONS:', formattedNotifications);
+
+    res.json({ success: true, notifications: formattedNotifications });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MARK SINGLE NOTIFICATION READ
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/notifications/:id/read', authMiddleware, (req, res) => {
-  db.run(
-    `UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`,
-    [req.params.id, req.user.id],
-    function (err) {
-      if (err) return res.status(500).json({ success: false, message: 'DB error' });
-      res.json({ success: true });
-    }
-  );
+router.put('/notifications/:id/read', authMiddleware, async (req, res) => {
+  try {
+    await prisma.notification.updateMany({
+      where: {
+        id: parseInt(req.params.id),
+        user_id: req.user.id
+      },
+      data: { is_read: 1 }
+    });
+
+    res.json({ success: true });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MANUAL OVERRIDE TASK STATUS (ADMIN ONLY)
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/tasks/:id/status', authMiddleware, (req, res) => {
-
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({
-      success: false,
-      message: 'Admin only'
-    });
-  }
-
-  const { status } = req.body;
-
-  db.run(
-    `UPDATE company_tasks
-     SET status = ?
-     WHERE id = ?`,
-    [status, req.params.id],
-    function (err) {
-
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          message: 'DB error'
-        });
-      }
-db.get(
-  `
-  SELECT company_stage_id
-  FROM company_tasks
-  WHERE id = ?
-  `,
-  [req.params.id],
-  (err2, taskRow) => {
-
-    if (err2 || !taskRow) {
-      return res.json({
-        success: true,
-        message: 'Task status updated'
-      });
+router.put('/tasks/:id/status', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, message: 'Admin only' });
     }
 
-    db.get(
-      `
-      SELECT COUNT(*) AS remaining
-      FROM company_tasks
-      WHERE company_stage_id = ?
-      AND status != 'COMPLETED'
-      `,
-      [taskRow.company_stage_id],
-      (err3, result) => {
+    const { status } = req.body;
+    const taskId = parseInt(req.params.id);
 
-const stageCompleted = result.remaining === 0;
+    await prisma.companyTask.update({
+      where: { id: taskId },
+      data: { status }
+    });
 
-db.run(
-  `
-  UPDATE company_stages
-  SET status = ?
-  WHERE id = ?
-  `,
-  [
-    stageCompleted ? 'COMPLETED' : 'IN_PROGRESS',
-    taskRow.company_stage_id
-  ],
-  function () {
+    const taskRow = await prisma.companyTask.findUnique({
+      where: { id: taskId },
+      select: { company_stage_id: true }
+    });
 
-    db.get(
-      `
-      SELECT company_id, stage_id
-      FROM company_stages
-      WHERE id = ?
-      `,
-      [taskRow.company_stage_id],
-      (err4, currentStage) => {
+    if (!taskRow) {
+      return res.json({ success: true, message: 'Task status updated' });
+    }
 
-        if (err4 || !currentStage) {
-          return res.json({
-            success: true,
-            message: 'Task status updated'
-          });
-        }
+    const remainingTasks = await prisma.companyTask.count({
+      where: {
+        company_stage_id: taskRow.company_stage_id,
+        status: { not: 'COMPLETED' }
+      }
+    });
 
-if (!stageCompleted) {
-console.log('STAGE NOT COMPLETED');
-console.log('CURRENT STAGE:', currentStage);
-  db.get(
-    `
-SELECT cs.id
-FROM company_stages cs
-JOIN stages s
-ON cs.stage_id = s.id
-WHERE cs.company_id = ?
-AND s.stage_order > (
-  SELECT s2.stage_order
-  FROM company_stages cs2
-  JOIN stages s2
-  ON cs2.stage_id = s2.id
-  WHERE cs2.id = ?
-)
-ORDER BY s.stage_order
-LIMIT 1
-    `,
-   [
-  currentStage.company_id,
-  taskRow.company_stage_id
-],
-    (errNext, nextStage) => {
+    const stageCompleted = remainingTasks === 0;
+
+    await prisma.companyStage.update({
+      where: { id: taskRow.company_stage_id },
+      data: { status: stageCompleted ? 'COMPLETED' : 'IN_PROGRESS' }
+    });
+
+    const currentStage = await prisma.companyStage.findUnique({
+      where: { id: taskRow.company_stage_id },
+      select: { company_id: true, stage_id: true }
+    });
+
+    if (!currentStage) {
+      return res.json({ success: true, message: 'Task status updated' });
+    }
+
+    if (!stageCompleted) {
+      const nextStage = await prisma.companyStage.findFirst({
+        where: {
+          company_id: currentStage.company_id,
+          stage: {
+            stage_order: {
+              gt: await prisma.stage.findUnique({
+                where: { id: currentStage.stage_id },
+                select: { stage_order: true }
+              }).then(s => s?.stage_order || 0)
+            }
+          }
+        },
+        include: { stage: true }
+      });
 
       if (nextStage) {
-console.log('LOCKING STAGE:', nextStage.id);
-db.run(
-  `
-  UPDATE company_stages
-  SET status = 'LOCKED'
-  WHERE company_id = ?
-  AND stage_id > ?
-  `,
-  [
-    currentStage.company_id,
-    currentStage.stage_id
-  ]
-);
-
+        await prisma.companyStage.updateMany({
+          where: {
+            company_id: currentStage.company_id,
+            stage: {
+              stage_order: { gt: currentStage.stage_id }
+            }
+          },
+          data: { status: 'LOCKED' }
+        });
       }
 
-      return res.json({
-        success: true,
-        message: 'Task status updated'
-      });
-
+      return res.json({ success: true, message: 'Task status updated' });
     }
-  );
 
-  return;
-}
-
-        db.get(
-          `
-SELECT cs.id
-FROM company_stages cs
-JOIN stages s
-ON cs.stage_id = s.id
-WHERE cs.company_id = ?
-AND s.stage_order > (
-  SELECT s2.stage_order
-  FROM company_stages cs2
-  JOIN stages s2
-  ON cs2.stage_id = s2.id
-  WHERE cs2.id = ?
-)
-ORDER BY s.stage_order
-LIMIT 1
-          `,
-         [
-  currentStage.company_id,
-  taskRow.company_stage_id
-],
-          (err5, nextStage) => {
-
-console.log('CURRENT STAGE =', currentStage);
-console.log('NEXT STAGE FOUND =', nextStage);
-
-if (!nextStage) {
-
-            if (nextStage) {
-              db.run(
-                `
-                UPDATE company_stages
-                SET status = 'IN_PROGRESS'
-                WHERE id = ?
-                `,
-                [nextStage.id]
-              );
-            }
-
-return res.json({
-              success: true,
-              message: 'Task status updated'
-            });
-
+    const nextStage = await prisma.companyStage.findFirst({
+      where: {
+        company_id: currentStage.company_id,
+        stage: {
+          stage_order: {
+            gt: await prisma.stage.findUnique({
+              where: { id: currentStage.stage_id },
+              select: { stage_order: true }
+            }).then(s => s?.stage_order || 0)
           }
         }
-      );
-      }
-    );
+      },
+      orderBy: { stage: { stage_order: 'asc' } }
+    });
 
-  }
-);
-
-      }
-    );
-
-  }
-);
-
+    if (nextStage) {
+      await prisma.companyStage.update({
+        where: { id: nextStage.id },
+        data: { status: 'IN_PROGRESS' }
+      });
     }
-  );
 
+    updateCompanyStatus(currentStage.company_id);
+
+    res.json({ success: true, message: 'Task status updated' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MANUAL OVERRIDE COMPANY STATUS (ADMIN ONLY)
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/companies/:id/status', authMiddleware, (req, res) => {
-
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({
-      success: false,
-      message: 'Admin only'
-    });
-  }
-
-  const { status } = req.body;
-
-  db.run(
-    `UPDATE companies
-     SET status = ?
-     WHERE id = ?`,
-    [status, req.params.id],
-    function (err) {
-
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          message: 'DB error'
-        });
-      }
-
-      res.json({
-        success: true,
-        message: 'Company status updated'
-      });
-
+router.put('/companies/:id/status', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, message: 'Admin only' });
     }
-  );
 
+    const { status } = req.body;
+    const companyId = parseInt(req.params.id);
+
+    await prisma.company.update({
+      where: { id: companyId },
+      data: { status }
+    });
+
+    res.json({ success: true, message: 'Company status updated' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MANUAL OVERRIDE STAGE STATUS (ADMIN ONLY)
 // ─────────────────────────────────────────────────────────────────────────────
-router.put('/stages/:id/status', authMiddleware, (req, res) => {
-
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({
-      success: false,
-      message: 'Admin only'
-    });
-  }
-
-  const { status } = req.body;
-
-  db.run(
-    `UPDATE company_stages
-     SET status = ?
-     WHERE id = ?`,
-    [status, req.params.id],
-    function (err) {
-
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          message: 'DB error'
-        });
-      }
-
-      res.json({
-        success: true,
-        message: 'Stage status updated'
-      });
-
+router.put('/stages/:id/status', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'ADMIN') {
+      return res.status(403).json({ success: false, message: 'Admin only' });
     }
-  );
 
+    const { status } = req.body;
+    const stageId = parseInt(req.params.id);
+
+    await prisma.companyStage.update({
+      where: { id: stageId },
+      data: { status }
+    });
+
+    res.json({ success: true, message: 'Stage status updated' });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false, message: 'DB error' });
+  }
 });
 
-router.post(
-  "/tasks/:taskId/final-license",
-  authMiddleware,
-  employeeOrAdmin,
-  upload.single("file"),
-  (req, res) => {
-    const { taskId } = req.params;
+// ─────────────────────────────────────────────────────────────────────────────
+// FINAL LICENSE UPLOAD
+// ─────────────────────────────────────────────────────────────────────────────
+router.post('/tasks/:taskId/final-license', authMiddleware, employeeOrAdmin, upload.single('file'), async (req, res) => {
+  try {
+    const taskId = parseInt(req.params.taskId);
 
     if (!req.file) {
-      return res.status(400).json({
-        success: false,
-        message: "File is required",
-      });
+      return res.status(400).json({ success: false, message: 'File is required' });
     }
 
     const fileUrl = `http://localhost:3000/uploads/${req.file.filename}`;
 
-    db.run(
-      `
-      INSERT INTO task_documents (
-        company_task_id,
-        file_name,
-        file_url,
-        uploaded_by,
-        status,
-        is_final_license
-      )
-      VALUES (?, ?, ?, ?, 'APPROVED', 1)
-      `,
-      [taskId, req.file.originalname, fileUrl, req.user.id],
-      function (err) {
-        if (err) {
-          console.log(err);
-          return res.status(500).json({ success: false });
-        }
+    await prisma.taskDocument.create({
+      data: {
+        company_task_id: taskId,
+        file_name: req.file.originalname,
+        file_url: fileUrl,
+        uploaded_by: req.user.id,
+        status: 'APPROVED'
+      }
+    });
 
-        db.get(
-  `
-  SELECT company_id
-  FROM company_tasks
-  WHERE id = ?
-  `,
-  [taskId],
-  function (err, task) {
-    console.log(task);
-    if (!err && task) {
-      db.run(
-        `
-        INSERT INTO notifications (
-          user_id,
-          message,
-          type,
-          related_company_id
-        )
-        SELECT
-          u.id,
-'licenseIssuedDesc',
-          'LICENSE_ISSUED',
-          ?
-        FROM users u
-        WHERE u.company_id = ?
-          AND u.role = 'CLIENT'
-        `,
-        [
-          task.company_id,
-          task.company_id
-        ]
-      );
+    const task = await prisma.companyTask.findUnique({
+      where: { id: taskId },
+      select: { company_id: true }
+    });
+
+    if (task) {
+      await prisma.notification.createMany({
+        data: await prisma.user.findMany({
+          where: {
+            company_id: task.company_id,
+            role: 'CLIENT'
+          },
+          select: { id: true }
+        }).then(users => users.map(u => ({
+          user_id: u.id,
+          message: 'licenseIssuedDesc',
+          type: 'LICENSE_ISSUED',
+          related_company_id: task.company_id
+        })))
+      });
     }
-  }
-);
 
-        db.run(
-          `
-          UPDATE company_tasks
-          SET status = 'COMPLETED'
-          WHERE id = ?
-          `,
-          [taskId],
-          function () {
-            db.get(
-              `
-              SELECT company_stage_id
-              FROM company_tasks
-              WHERE id = ?
-              `,
-              [taskId],
-              function (err2, taskRow) {
-                if (err2 || !taskRow) {
-                  return res.json({ success: true });
-                }
+    await prisma.companyTask.update({
+      where: { id: taskId },
+      data: { status: 'COMPLETED' }
+    });
 
-                db.get(
-                  `
-                  SELECT COUNT(*) AS remaining
-                  FROM company_tasks
-                  WHERE company_stage_id = ?
-                  AND status != 'COMPLETED'
-                  `,
-                  [taskRow.company_stage_id],
-                  function (err3, result) {
-                    if (err3) {
-                      return res.json({ success: true });
-                    }
+    const taskRow = await prisma.companyTask.findUnique({
+      where: { id: taskId },
+      select: { company_stage_id: true }
+    });
 
-                    if (result.remaining === 0) {
-                      db.run(
-                        `
-                        UPDATE company_stages
-                        SET status = 'COMPLETED'
-                        WHERE id = ?
-                        `,
-                        [taskRow.company_stage_id],
-                        function () {
-                          db.get(
-                            `
-                            SELECT company_id
-                            FROM company_stages
-                            WHERE id = ?
-                            `,
-                            [taskRow.company_stage_id],
-                            function (err4, currentStage) {
-                              if (err4 || !currentStage) {
-                                return res.json({ success: true });
-                              }
+    if (!taskRow) {
+      return res.json({ success: true });
+    }
 
-                              db.get(
-                                `
-                                SELECT cs.id
-                                FROM company_stages cs
-                                JOIN stages s ON cs.stage_id = s.id
-                                WHERE cs.company_id = ?
-                                  AND s.stage_order > (
-                                    SELECT s2.stage_order
-                                    FROM company_stages cs2
-                                    JOIN stages s2 ON cs2.stage_id = s2.id
-                                    WHERE cs2.id = ?
-                                  )
-                                ORDER BY s.stage_order
-                                LIMIT 1
-                                `,
-                                [
-                                  currentStage.company_id,
-                                  taskRow.company_stage_id,
-                                ],
-                                function (err5, nextStage) {
-if (nextStage) {
+    const remainingTasks = await prisma.companyTask.count({
+      where: {
+        company_stage_id: taskRow.company_stage_id,
+        status: { not: 'COMPLETED' }
+      }
+    });
 
-  db.run(
-    `
-    UPDATE company_stages
-    SET status = 'IN_PROGRESS'
-    WHERE id = ?
-    `,
-    [nextStage.id],
-    async function () {
-
-       updateCompanyStatus(
-        currentStage.company_id
-      );
-
-      return res.json({
-        success: true,
+    if (remainingTasks === 0) {
+      await prisma.companyStage.update({
+        where: { id: taskRow.company_stage_id },
+        data: { status: 'COMPLETED' }
       });
 
-    }
-  );
+      const currentStage = await prisma.companyStage.findUnique({
+        where: { id: taskRow.company_stage_id },
+        select: { company_id: true }
+      });
 
-} else {
-
-   updateCompanyStatus(
-    currentStage.company_id
-  );
-
-  return res.json({
-    success: true,
-  });
-
-}
-                                }
-                              );
-                            }
-                          );
-                        }
-                      );
-                    } else {
-                      return res.json({
-                        success: true,
-                        
-                      });
-                    }
-                  }
-                );
-              }
-            );
-          }
-        );
+      if (!currentStage) {
+        return res.json({ success: true });
       }
-    );
+
+      const nextStage = await prisma.companyStage.findFirst({
+        where: {
+          company_id: currentStage.company_id,
+          stage: {
+            stage_order: {
+              gt: await prisma.companyStage.findUnique({
+                where: { id: taskRow.company_stage_id },
+                include: { stage: { select: { stage_order: true } } }
+              }).then(cs => cs?.stage?.stage_order || 0)
+            }
+          }
+        },
+        orderBy: { stage: { stage_order: 'asc' } }
+      });
+
+      if (nextStage) {
+        await prisma.companyStage.update({
+          where: { id: nextStage.id },
+          data: { status: 'IN_PROGRESS' }
+        });
+      }
+
+      updateCompanyStatus(currentStage.company_id);
+    }
+
+    res.json({ success: true });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ success: false });
   }
-);
+});
+
 module.exports = router;

@@ -1,497 +1,259 @@
-const db = require("../db");
-const {
-    generateWorkflow
-} = require('../services/workflow.service');
+const prisma = require('../../prisma/prisma');
+const { generateWorkflow } = require('../services/workflow.service');
 
 // CREATE COMPANY
-exports.createCompany = (req, res) => {
+exports.createCompany = async (req, res) => {
+  try {
+    const {
+      name,
+      manager_name,
+      country,
+      sector_id,
+      founders,
+      description,
+      phone,
+      email
+    } = req.body;
 
-const {
-  name,
-  manager_name,
-  country,
-  sector_id,
-  founders,
-  description,
-  phone,
-  email
-} = req.body;
+    const cleanFounders = founders?.filter(founder => founder.trim() !== "") || [];
 
-const cleanFounders =
-  founders?.filter(
-    founder => founder.trim() !== ""
-  ) || [];
+    // validation
+    if (!name || !manager_name || !country || !sector_id) {
+      return res.status(400).json({
+        message: "Missing required fields"
+      });
+    }
 
-  // validation
-  if (!name || !manager_name || !country || !sector_id) {
-    return res.status(400).json({
-      message: "Missing required fields"
+    // check sector exists
+    const sector = await prisma.sector.findUnique({
+      where: { id: parseInt(sector_id) }
     });
-  }
 
-  // check sector exists
-  db.get(
-    "SELECT * FROM sectors WHERE id = ?",
-    [sector_id],
-    (err, sector) => {
+    if (!sector) {
+      return res.status(400).json({
+        message: "Sector not found"
+      });
+    }
 
-      if (err) {
-        return res.status(500).json({
-          message: "Database error"
-        });
-      }
-
-      if (!sector) {
-        return res.status(400).json({
-          message: "Sector not found"
-        });
-      }
-
-      // create company
-      db.run(
-        `
-        INSERT INTO companies
-(
+    // create company
+    const company = await prisma.company.create({
+      data: {
         name,
-         manager_name,
-         country,
-         sector_id,
-         description,
-         phone,
-         email,
-         status
-        )
+        manager_name,
+        country,
+        sector_id: parseInt(sector_id),
+        description: description || null,
+        phone: phone || null,
+        email: email || null,
+        status: "PENDING"
+      }
+    });
 
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-        [
-          name,
-          manager_name,
-          country,
-          sector_id,
-          description,
-          phone,
-          email,
-         "PENDING"
-         ],
+    const companyId = company.id;
 
-        function (err) {
-
-          if (err) {
-            console.log(err);
-
-            return res.status(500).json({
-              message: err.message
-            });
-          }
-
-          const companyId = this.lastID;
-
-          generateWorkflow(companyId, sector_id)
-    .then(() => {
+    // generate workflow (fire-and-forget)
+    generateWorkflow(companyId, parseInt(sector_id))
+      .then(() => {
         console.log('Workflow generated ✅');
-    })
-    .catch((err) => {
-        console.error(
-            'Workflow generation failed ❌',
-            err
-        );
+      })
+      .catch((err) => {
+        console.error('Workflow generation failed ❌', err);
+      });
+
+    // link company to current user
+    if (req.user) {
+      await prisma.user.update({
+        where: { id: req.user.id },
+        data: { company_id: companyId }
+      });
+    }
+
+    // founders
+    if (cleanFounders.length > 0) {
+      await prisma.founder.createMany({
+        data: cleanFounders.map(founder => ({
+          company_id: companyId,
+          full_name: founder
+        }))
+      });
+    }
+
+    res.status(201).json({
+      message: "Company created successfully ✅",
+      company_id: companyId
     });
 
-// link company to current user
-if (req.user) {
-
-  db.run(
-    `
-    UPDATE users
-    SET company_id = ?
-    WHERE id = ?
-    `,
-    [companyId, req.user.id]
-  );
-
-}
-          // founders — fire-and-forget inserts; response always sent below
-          if (cleanFounders.length > 0) {
-
-            cleanFounders.forEach((founder) => {
-
-              db.run(
-                `
-                INSERT INTO founders
-                (company_id, full_name)
-                VALUES (?, ?)
-                `,
-                [companyId, founder]
-              );
-            });
-
-          }
-
-          // C-06 fix: response is unconditional — fires whether founders were
-          // provided or not. Previously it was inside the if-block above,
-          // causing the request to hang when cleanFounders.length === 0.
-          res.status(201).json({
-            message: "Company created successfully ✅",
-            company_id: companyId
-          });
-
-        }
-      );
-
-    }
-  );
-
-};
-// GET COMPANY BY ID
-exports.getCompanyById = (req, res) => {
-
-  const companyId = req.params.id;
-
-  db.get(
-    `
-    SELECT * FROM companies
-    WHERE id = ?
-    `,
-    [companyId],
-
-    (err, company) => {
-
-      if (err) {
-        return res.status(500).json({
-          message: "Database error"
-        });
-      }
-
-      if (!company) {
-        return res.status(404).json({
-          message: "Company not found"
-        });
-      }
-
-      // founders
-      db.all(
-        `
-        SELECT full_name
-        FROM founders
-        WHERE company_id = ?
-        `,
-        [companyId],
-
-        (err, founders) => {
-
-          if (err) {
-            return res.status(500).json({
-              message: "Database error"
-            });
-          }
-
-          company.founders = founders;
-
-          res.status(200).json(company);
-
-        }
-      );
-
-    }
-  );
-
-};
-
-
-// UPDATE COMPANY
-exports.updateCompany = (req, res) => {
-
-  const companyId = req.params.id;
-
-const {
-  name,
-  manager_name,
-  country,
-  sector_id,
-  founders,
-  description,
-  phone,
-  email,
-  branches_count,
-  logo_url
-} = req.body;
-
-  // ownership validation
- if (
-  req.user.role !== "ADMIN" &&
-  req.user.company_id != companyId
-) {
-  return res.status(403).json({
-    message: "Unauthorized"
-  });
-}
-
-  // validation
-  if (!name || !manager_name || !country || !sector_id) {
-
-    return res.status(400).json({
-      message: "Missing required fields"
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: err.message
     });
-
   }
-
-  const cleanFounders =
-    founders?.filter(
-      founder => founder.trim() !== ""
-    ) || [];
-
-  // check sector exists
-  db.get(
-    "SELECT * FROM sectors WHERE id = ?",
-    [sector_id],
-
-    (err, sector) => {
-
-      if (err) {
-
-        return res.status(500).json({
-          message: "Database error"
-        });
-
-      }
-
-      if (!sector) {
-
-        return res.status(400).json({
-          message: "Sector not found"
-        });
-
-      }
-
-db.get(
-  `
-  SELECT sector_id, status
-  FROM companies
-  WHERE id = ?
-  `,
-  [companyId],
-  (err, currentCompany) => {
-
-    if (err) {
-      return res.status(500).json({
-        message: "Database error"
-      });
-    }
-
-const sectorChanged =
-  Number(currentCompany.sector_id) !== Number(sector_id);
-
-const newStatus = sectorChanged
-  ? "UNDER_REVIEW"
-  : currentCompany.status;
-
-
-      db.run(
-        `
-UPDATE companies
-SET
-  name = ?,
-  manager_name = ?,
-  country = ?,
-  sector_id = ?,
-  status = ?,
-  description = ?,
-  phone = ?,
-  email = ?,
-  branches_count = ?,
-  logo_url = ?
-WHERE id = ?
-        `,
-[
-  name,
-  manager_name,
-  country,
-  Number(sector_id),
-  newStatus,
-  description,
-  phone,
-  email,
-  branches_count,
-  logo_url,
-  companyId
-],
-
-        function (err) {
-
-          if (err) {
-
-            console.log(err);
-
-            return res.status(500).json({
-              message: "Update failed"
-            });
-
-          }
-
-          if (this.changes === 0) {
-
-            return res.status(404).json({
-              message: "Company not found"
-            });
-
-          }
-          
-          // مزامنة إيميل العميل مع إيميل الشركة
-db.run(
-  `
-  UPDATE users
-  SET email = ?
-  WHERE company_id = ?
-  AND role = 'CLIENT'
-  `,
-  [email, companyId]
-);
-
-if (sectorChanged) {
-  db.run(
-    `
-    DELETE FROM company_tasks
-    WHERE company_id = ?
-    `,
-    [companyId],
-    (err) => {
-
-      if (err) {
-        console.log(err);
-        return;
-      }
-
-      db.run(
-        `
-        DELETE FROM company_stages
-        WHERE company_id = ?
-        `,
-        [companyId],
-        async (err) => {
-
-          if (err) {
-            console.log(err);
-            return;
-          }
-
-          await generateWorkflow(
-            companyId,
-            Number(sector_id)
-          );
-
-        }
-      );
-
-    }
-  );
-}
-
-          // delete old founders
-          db.run(
-            `
-            DELETE FROM founders
-            WHERE company_id = ?
-            `,
-            [companyId],
-
-            (err) => {
-
-              if (err) {
-
-                return res.status(500).json({
-                  message: "Failed updating founders"
-                });
-
-              }
-
-              // no founders
-              if (cleanFounders.length === 0) {
-
-                return res.status(200).json({
-                  message: "Company updated successfully ✅"
-                });
-
-              }
-
-              let completed = 0;
-
-              cleanFounders.forEach((founder) => {
-
-                db.run(
-                  `
-                  INSERT INTO founders
-                  (company_id, full_name)
-                  VALUES (?, ?)
-                  `,
-                  [companyId, founder],
-
-                  (err) => {
-
-                    if (err) {
-
-                      console.log(err);
-
-                      return res.status(500).json({
-                        message: "Failed inserting founders"
-                      });
-
-                    }
-
-                    completed++;
-
-                    if (completed === cleanFounders.length) {
-
-                      return res.status(200).json({
-                        message: "Company updated successfully ✅"
-                      });
-
-                    }
-
-                  }
-                );
-
-              });
-
-            }
-          );
-
-        }
-      );
-
-    }
-  );
-    })
 };
 
-// SUBMIT COMPANY
-exports.submitCompany = (req, res) => {
+// GET COMPANY BY ID
+exports.getCompanyById = async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  const companyId = req.params.id;
-db.get(
-  `
-  SELECT *
-  FROM companies
-  WHERE id = ?
-  `,
-  [companyId],
-
-  (err, company) => {
-
-    if (err) {
-
-      return res.status(500).json({
-        message: "Database error"
-      });
-
-    }
+    const company = await prisma.company.findUnique({
+      where: { id: companyId }
+    });
 
     if (!company) {
-
       return res.status(404).json({
         message: "Company not found"
       });
+    }
 
+    const founders = await prisma.founder.findMany({
+      where: { company_id: companyId },
+      select: { full_name: true }
+    });
+
+    company.founders = founders;
+
+    res.status(200).json(company);
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: "Database error"
+    });
+  }
+};
+
+// UPDATE COMPANY
+exports.updateCompany = async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
+
+    const {
+      name,
+      manager_name,
+      country,
+      sector_id,
+      founders,
+      description,
+      phone,
+      email,
+      branches_count,
+      logo_url
+    } = req.body;
+
+    // ownership validation
+    if (req.user.role !== "ADMIN" && req.user.company_id != companyId) {
+      return res.status(403).json({
+        message: "Unauthorized"
+      });
+    }
+
+    // validation
+    if (!name || !manager_name || !country || !sector_id) {
+      return res.status(400).json({
+        message: "Missing required fields"
+      });
+    }
+
+    const cleanFounders = founders?.filter(founder => founder.trim() !== "") || [];
+
+    // check sector exists
+    const sector = await prisma.sector.findUnique({
+      where: { id: parseInt(sector_id) }
+    });
+
+    if (!sector) {
+      return res.status(400).json({
+        message: "Sector not found"
+      });
+    }
+
+    const currentCompany = await prisma.company.findUnique({
+      where: { id: companyId },
+      select: { sector_id: true, status: true }
+    });
+
+    const sectorChanged = Number(currentCompany.sector_id) !== Number(sector_id);
+    const newStatus = sectorChanged ? "UNDER_REVIEW" : currentCompany.status;
+
+    await prisma.company.update({
+      where: { id: companyId },
+      data: {
+        name,
+        manager_name,
+        country,
+        sector_id: parseInt(sector_id),
+        status: newStatus,
+        description: description || null,
+        phone: phone || null,
+        email: email || null,
+        branches_count: branches_count ? parseInt(branches_count) : null,
+        logo_url: logo_url || null
+      }
+    });
+
+    // مزامنة إيميل العميل مع إيميل الشركة
+    await prisma.user.updateMany({
+      where: {
+        company_id: companyId,
+        role: 'CLIENT'
+      },
+      data: { email }
+    });
+
+    // if sector changed, regenerate workflow
+    if (sectorChanged) {
+      await prisma.companyTask.deleteMany({
+        where: { company_id: companyId }
+      });
+
+      await prisma.companyStage.deleteMany({
+        where: { company_id: companyId }
+      });
+
+      await generateWorkflow(companyId, parseInt(sector_id));
+    }
+
+    // delete old founders
+    await prisma.founder.deleteMany({
+      where: { company_id: companyId }
+    });
+
+    // insert new founders
+    if (cleanFounders.length > 0) {
+      await prisma.founder.createMany({
+        data: cleanFounders.map(founder => ({
+          company_id: companyId,
+          full_name: founder
+        }))
+      });
+    }
+
+    res.status(200).json({
+      message: "Company updated successfully ✅"
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: "Update failed"
+    });
+  }
+};
+
+// SUBMIT COMPANY
+exports.submitCompany = async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
+
+    const company = await prisma.company.findUnique({
+      where: { id: companyId }
+    });
+
+    if (!company) {
+      return res.status(404).json({
+        message: "Company not found"
+      });
     }
 
     // validation before submit
@@ -503,220 +265,149 @@ db.get(
       !company.phone ||
       !company.email
     ) {
-
       return res.status(400).json({
         message: "Complete all company information before submission"
       });
-
     }
 
-    // continue submit
-    db.run(
-      `
-      UPDATE companies
-      SET status = ?
-      WHERE id = ?
-      `,
-      ["PENDING", companyId],
+    await prisma.company.update({
+      where: { id: companyId },
+      data: { status: "PENDING" }
+    });
 
-      function (err) {
+    res.status(200).json({
+      message: "Company submitted successfully ✅"
+    });
 
-        if (err) {
-
-          return res.status(500).json({
-            message: "Submit failed"
-          });
-
-        }
-
-        if (this.changes === 0) {
-
-          return res.status(404).json({
-            message: "Company not found"
-          });
-
-        }
-
-        res.status(200).json({
-          message: "Company submitted successfully ✅"
-        });
-
-      }
-    );
-
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: "Submit failed"
+    });
   }
-);
-
 };
 
 // GET ALL COMPANIES
-exports.getAllCompanies = (req, res) => {
-  if (req.user.role !== "ADMIN") {
+exports.getAllCompanies = async (req, res) => {
+  try {
+    if (req.user.role !== "ADMIN") {
+      return res.status(403).json({
+        message: "Access denied"
+      });
+    }
 
-    return res.status(403).json({
-      message: "Access denied"
+    const companies = await prisma.company.findMany({
+      select: {
+        id: true,
+        name: true,
+        manager_name: true,
+        country: true,
+        status: true
+      }
     });
 
+    res.status(200).json(companies);
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: "Database error"
+    });
   }
-
-  db.all(
-    `
-    SELECT
-      id,
-      name,
-      manager_name,
-      country,
-      status
-    FROM companies
-    `,
-
-    [],
-
-    (err, companies) => {
-
-      if (err) {
-
-        return res.status(500).json({
-          message: "Database error"
-        });
-
-      }
-
-      res.status(200).json(companies);
-
-    }
-  );
-
 };
+
 // APPROVE COMPANY
-exports.approveCompany = (req, res) => {
+exports.approveCompany = async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  const companyId = req.params.id;
-if (req.user.role !== "ADMIN") {
-
-  return res.status(403).json({
-    message: "Access denied"
-  });
-
-}
-
-  db.run(
-    `
-    UPDATE companies
-    SET status = ?
-    WHERE id = ?
-    `,
-    ["APPROVED", companyId],
-
-    function (err) {
-
-      if (err) {
-
-        return res.status(500).json({
-          message: "Approve failed"
-        });
-
-      }
-
-      res.status(200).json({
-        message: "Company approved ✅"
+    if (req.user.role !== "ADMIN") {
+      return res.status(403).json({
+        message: "Access denied"
       });
-
     }
-  );
 
+    await prisma.company.update({
+      where: { id: companyId },
+      data: { status: "APPROVED" }
+    });
+
+    res.status(200).json({
+      message: "Company approved ✅"
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: "Approve failed"
+    });
+  }
 };
 
-/// REJECT COMPANY
-exports.rejectCompany = (req, res) => {
+// REJECT COMPANY
+exports.rejectCompany = async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  const companyId = req.params.id;
-if (req.user.role !== "ADMIN") {
-
-  return res.status(403).json({
-    message: "Access denied"
-  });
-
-}
-
-  db.run(
-    `
-    UPDATE companies
-    SET status = ?
-    WHERE id = ?
-    `,
-    ["REJECTED", companyId],
-
-    function (err) {
-
-      if (err) {
-
-        return res.status(500).json({
-          message: "Reject failed"
-        });
-
-      }
-
-      if (this.changes === 0) {
-
-        return res.status(404).json({
-          message: "Company not found"
-        });
-
-      }
-
-      res.status(200).json({
-        message: "Company rejected ❌"
+    if (req.user.role !== "ADMIN") {
+      return res.status(403).json({
+        message: "Access denied"
       });
-
     }
-  );
 
+    const company = await prisma.company.update({
+      where: { id: companyId },
+      data: { status: "REJECTED" }
+    });
+
+    if (!company) {
+      return res.status(404).json({
+        message: "Company not found"
+      });
+    }
+
+    res.status(200).json({
+      message: "Company rejected ❌"
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: "Reject failed"
+    });
+  }
 };
 
 // NEEDS COMPLETION
-exports.needsCompletionCompany = (req, res) => {
+exports.needsCompletionCompany = async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.id);
 
-  const companyId = req.params.id;
-if (req.user.role !== "ADMIN") {
-
-  return res.status(403).json({
-    message: "Access denied"
-  });
-
-}
-
-  db.run(
-    `
-    UPDATE companies
-    SET status = ?
-    WHERE id = ?
-    `,
-    ["NEEDS_COMPLETION", companyId],
-
-    function (err) {
-
-      if (err) {
-
-        return res.status(500).json({
-          message: "Update failed"
-        });
-
-      }
-
-      if (this.changes === 0) {
-
-        return res.status(404).json({
-          message: "Company not found"
-        });
-
-      }
-
-      res.status(200).json({
-        message: "Company marked as NEEDS_COMPLETION ⚠️"
+    if (req.user.role !== "ADMIN") {
+      return res.status(403).json({
+        message: "Access denied"
       });
-
     }
-  );
 
+    const company = await prisma.company.update({
+      where: { id: companyId },
+      data: { status: "NEEDS_COMPLETION" }
+    });
+
+    if (!company) {
+      return res.status(404).json({
+        message: "Company not found"
+      });
+    }
+
+    res.status(200).json({
+      message: "Company marked as NEEDS_COMPLETION ⚠️"
+    });
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({
+      message: "Update failed"
+    });
+  }
 };

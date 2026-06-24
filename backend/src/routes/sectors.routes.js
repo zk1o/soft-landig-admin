@@ -1,31 +1,33 @@
 const express = require('express');
 const router = express.Router();
-const db = require('../db');
 
-router.get('/', (req, res) => {
+const prisma = require('../../prisma/prisma');
 
-  db.all(
-    `
-    SELECT *
-    FROM sectors
-    ORDER BY id
-    `,
-    [],
-    (err, rows) => {
+router.get('/', async (req, res) => {
 
-      if (err) {
-        return res.status(500).json({
-          success: false
-        });
+  try {
+
+    const sectors = await prisma.sector.findMany({
+      orderBy: {
+        id: 'asc'
       }
+    });
 
-      res.json({
-        success: true,
-        sectors: rows
-      });
+    res.json({
+      success: true,
+      sectors
+    });
 
-    }
-  );
+  } catch (error) {
+
+    console.error(error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch sectors'
+    });
+
+  }
 
 });
 

@@ -2,51 +2,30 @@ const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
-const db = require('../db');
+const prisma = require('../../prisma/prisma');
 const upload = require("../middleware/upload");
 
 const authMiddleware = require('../middleware/authMiddleware');
 const checkOwnership = require('../middleware/ownership');
 const checkRole = require("../middleware/checkRole");
 
-const { generateWorkflow } =
-require('../services/workflow.service');
-
-const { sendOTP } =
-require("../services/email.service");
+const { generateWorkflow } = require('../services/workflow.service');
+const { sendOTP } = require("../services/email.service");
 
 const PHONE_REGEX = /^\d{10}$/;
 
 function generateOTP() {
-
-return Math.floor(
-100000 +
-Math.random() *
-900000
-).toString();
-
+  return Math.floor(100000 + Math.random() * 900000).toString();
 }
 
 function getExpiry() {
-
-return new Date(
-Date.now() +
-5 *
-60 *
-1000
-).toISOString();
-
+  return new Date(Date.now() + 5 * 60 * 1000).toISOString();
 }
 
 function getResendTime() {
-
-return new Date(
-Date.now() +
-35 *
-1000
-).toISOString();
-
+  return new Date(Date.now() + 35 * 1000).toISOString();
 }
+
 // ================= HELPERS =================
 
 function sendSuccess(res, message, data = {}, status = 200) {
@@ -65,20 +44,14 @@ function sendError(res, status, message, data = {}) {
   });
 }
 
-function isDuplicateEmailError(err) {
-  return err && err.code === 'SQLITE_CONSTRAINT';
-}
-
 function isValidPhone(phone) {
   return PHONE_REGEX.test(String(phone || ''));
 }
 
-function findUserByEmail(email, callback) {
-  db.get(
-    `SELECT * FROM users WHERE email = ?`,
-    [email],
-    callback
-  );
+async function findUserByEmail(email) {
+  return await prisma.user.findUnique({
+    where: { email }
+  });
 }
 
 // ================= REGISTER WITH COMPANY =================
@@ -90,2221 +63,874 @@ router.post(
     { name: "companyProfile", maxCount: 1 }
   ]),
   async (req, res) => {
-
-  try {
-
-    const {
-      name,
-      email,
-      password,
-      company_name,
-      manager_name,
-      sector_id,
-      country,
-      phone,
-      description,
-      founders
-    } = req.body;
-
-    if (!email || !password || !company_name) {
-
-      return sendError(
-        res,
-        400,
-        'Missing required fields'
-      );
-
-    }
-
-    if (phone && !isValidPhone(phone)) {
-
-      return sendError(
-        res,
-        400,
-        'Phone must be exactly 10 digits'
-      );
-
-    }
-
-    // check existing email
-    findUserByEmail(
-      email,
-      async (err, existingUser) => {
-
-        if (err) {
-
-          console.error("DB ERROR:", err);
-
-          return sendError(
-            res,
-            500,
-            "Database error"
-          );
-
-        }
-
-        if (existingUser) {
-
-          return sendError(
-            res,
-            400,
-            'Email already exists'
-          );
-
-        }
-const otp = generateOTP();
-
-// نحفظ بيانات التسجيل مع اسم ملف اللوقو
-const payload = {
-  ...req.body,
-  logo_url: req.files?.logo?.[0]?.filename || null,
-};
-
-db.run(
-  `
-  DELETE FROM otp_requests
-  WHERE email = ?
-  AND type = 'REGISTER'
-  `,
-  [email]
-);
-
-db.run(
-  `
-  INSERT INTO otp_requests
-  (
-    email,
-    otp,
-    type,
-    payload,
-    expires_at,
-    resend_after
-  )
-  VALUES
-  (
-    ?,
-    ?,
-    ?,
-    ?,
-    ?,
-    ?
-  )
-  `,
-  [
-    email,
-    otp,
-    "REGISTER",
-    JSON.stringify(payload),
-    getExpiry(),
-    getResendTime(),
-  ],
-
-  async (otpErr) => {
-
-    if (otpErr) {
-
-      console.log(otpErr);
-
-      return sendError(
-        res,
-        500,
-        "OTP error"
-      );
-
-    }
-
     try {
-
-      await sendOTP(email, otp);
-
-      return sendSuccess(
-        res,
-        "OTP sent",
-        {
-          requiresOTP: true
-        }
-      );
-
-    } catch {
-
-      return sendError(
-        res,
-        500,
-        "Email failed"
-      );
-
-    }
-
-  }
-);
-
-return;
-        // hash password
-        const hashedPassword =
-          await bcrypt.hash(password, 10);
-
-        // create company
-        db.run(
-          `
-          INSERT INTO companies
-          (
-            name,
-            manager_name,
-            country,
-            sector_id,
-            description,
-            phone,
-            email,
-            status
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          `,
-          [
-            company_name,
-            manager_name || name,
-            country,
-            sector_id,
-            description || "",
-            phone || "",
-            email,
-            "PENDING"
-          ],
-
-          function (err) {
-
-if (err) {
-
-  console.error(
-    "Company insert error:",
-    err
-  );
-
-  return sendError(
-    res,
-    500,
-    "Error creating company"
-  );
-
-}
-
-            const companyId = this.lastID;
-
-            // Send notification to all admins
-db.all(
-  `SELECT id FROM users WHERE role = 'ADMIN'`,
-  [],
-  (err, admins) => {
-    if (err) {
-      console.error("Failed to fetch admins:", err);
-      return;
-    }
-
-    admins.forEach((admin) => {
-      db.run(
-        `
-        INSERT INTO notifications
-        (user_id, message, type, is_read)
-        VALUES (?, ?, ?, 0)
-        `,
-[
-  admin.id,
-  `newCompanyRegisteredDesc|${company_name}`,
-  "NEW_COMPANY"
-]
-      );
-    });
-  }
-);
-
-            // generate workflow
-            generateWorkflow(companyId, sector_id)
-              .then(() => {
-                console.log("Workflow generated ✅");
-              })
-              .catch((err) => {
-                console.error(
-                  "Workflow generation failed ❌",
-                  err
-                );
-              });
-
-            // founders
-            if (
-              founders &&
-              Array.isArray(founders)
-            ) {
-
-              founders.forEach((founderName) => {
-
-                db.run(
-                  `
-                  INSERT INTO founders
-                  (company_id, full_name)
-                  VALUES (?, ?)
-                  `,
-                  [companyId, founderName]
-                );
-
-              });
-
-            }
-
-            // create user
-            db.run(
-              `
-              INSERT INTO users
-(
-  name,
-  email,
-  password,
-  role,
-  company_id,
-  status
-)
-VALUES (?, ?, ?, ?, ?, ?)
-              `,
-              [
-  name,
-  email,
-  hashedPassword,
-  "CLIENT",
-  companyId,
-  "ACTIVE"
-],
-
-              function (err) {
-
-                if (err) {
-
-                  console.error(
-                    "User insert error:",
-                    err
-                  );
-                  if (
-                    isDuplicateEmailError(err)
-                  ) {
-
-                    return sendError(
-                      res,
-                      400,
-                      "Email already exists"
-                    );
-
-                  }
-
-                  return sendError(
-                    res,
-                    500,
-                    "Error creating user"
-                  );
-
-                }
-
-                const token = jwt.sign(
-                  {
-                    id: this.lastID,
-                    role: 'CLIENT',
-                    company_id: companyId
-                  },
-                  process.env.JWT_SECRET || 'secret_key',
-                  {
-                    expiresIn: '7d'
-                  }
-                );
-
-                sendSuccess(
-                  res,
-                  'User & Company created ✅',
-                  {
-                    token,
-
-                    user: {
-                      id: this.lastID,
-                      name,
-                      email,
-                      role: 'CLIENT',
-                      company_id: companyId
-                    }
-                  }
-                );
-
-              }
-            );
-
-          }
-        );
-
-      }
-    );
-
-  } catch (err) {
-
-    console.error(err);
-
-    sendError(
-      res,
-      500,
-      'Server error'
-    );
-
-  }
-
-});
-
-// ================= LOGIN =================
-router.post('/login', async (req, res) => {
-
-try {
-
-const {
-email,
-password
-} = req.body;
-
-if (
-!email ||
-!password
-) {
-
-return sendError(
-res,
-400,
-'Email and password are required'
-);
-
-}
-
-findUserByEmail(
-
-email,
-
-async (
-err,
-user
-) => {
-
-if (err) {
-
-console.error(err);
-
-return sendError(
-res,
-500,
-'Database error'
-);
-
-}
-
-if (!user) {
-
-return sendError(
-res,
-401,
-'Invalid credentials'
-);
-
-}
-
-if (
-user.status &&
-user.status.toUpperCase() === 'INACTIVE'
-) {
-
-return sendError(
-res,
-403,
-'Your account has been deactivated'
-);
-
-}
-
-const isMatch =
-await bcrypt.compare(
-password,
-user.password
-);
-
-if (!isMatch) {
-
-return sendError(
-res,
-401,
-'Invalid credentials'
-);
-
-}
-
-// إنشاء OTP
-const otp =
-generateOTP();
-
-// حذف أي OTP قديم
-db.run(
-`
-DELETE FROM otp_requests
-WHERE email = ?
-AND type = 'LOGIN'
-`,
-[email]
-);
-
-// حفظ OTP
-db.run(
-`
-INSERT INTO otp_requests
-(
-email,
-otp,
-type,
-expires_at,
-resend_after
-)
-VALUES
-(
-?,
-?,
-?,
-?,
-?
-)
-`,
-[
-email,
-otp,
-'LOGIN',
-getExpiry(),
-getResendTime()
-],
-
-async (otpErr) => {
-
-if (otpErr) {
-
-console.log(otpErr);
-
-return sendError(
-res,
-500,
-'OTP error'
-);
-
-}
-
-try {
-
-await sendOTP(
-email,
-otp
-);
-
-return sendSuccess(
-res,
-'OTP sent',
-{
-requiresOTP:
-true
-}
-);
-
-}
-
-catch (mailErr) {
-
-console.log(
-mailErr
-);
-
-return sendError(
-res,
-500,
-'Email failed'
-);
-
-}
-
-}
-
-);
-
-}
-
-);
-
-}
-
-catch (error) {
-
-console.error(error);
-
-return sendError(
-res,
-500,
-'Server error'
-);
-
-}
-
-});
-router.post(
-"/verify-login-otp",
-
-async (
-req,
-res
-) => {
-
-try {
-
-const {
-email,
-otp
-} = req.body;
-
-if (
-!email ||
-!otp
-) {
-
-return sendError(
-res,
-400,
-"OTP required"
-);
-
-}
-
-db.get(
-
-`
-SELECT *
-FROM otp_requests
-WHERE email = ?
-AND otp = ?
-AND type = 'LOGIN'
-`,
-
-[
-email,
-otp
-],
-
-(
-err,
-otpRow
-) => {
-
-if (
-err
-) {
-
-return sendError(
-res,
-500,
-"Database error"
-);
-
-}
-
-if (
-!otpRow
-) {
-
-return sendError(
-res,
-400,
-"رمز التحقق غير صحيح"
-);
-
-}
-
-if (
-new Date(
-otpRow.expires_at
-) < new Date()
-) {
-
-return sendError(
-res,
-400,
-"انتهت صلاحية الرمز"
-);
-
-}
-
-findUserByEmail(
-
-email,
-
-async (
-err,
-user
-) => {
-
-if (
-err ||
-!user
-) {
-
-return sendError(
-res,
-404,
-"User not found"
-);
-
-}
-
-const token =
-jwt.sign(
-
-{
-id:
-user.id,
-
-role:
-user.role,
-
-company_id:
-user.company_id
-
-},
-
-process.env.JWT_SECRET
-||
-"secret_key",
-
-{
-expiresIn:
-"7d"
-}
-
-);
-
-db.run(
-
-`
-DELETE FROM otp_requests
-WHERE email = ?
-AND type = 'LOGIN'
-`,
-
-[
-email
-]
-
-);
-
-return sendSuccess(
-
-res,
-
-"Login successful ✅",
-
-{
-
-token,
-
-user: {
-
-id:
-user.id,
-
-name:
-user.name,
-
-email:
-user.email,
-
-role:
-user.role,
-
-company_id:
-user.company_id
-
-}
-
-}
-
-);
-
-}
-
-);
-
-}
-
-);
-
-}
-
-catch (
-error
-) {
-
-console.log(
-error
-);
-
-return sendError(
-res,
-500,
-"Server error"
-);
-
-}
-
-}
-);
-// ================= CURRENT USER =================
-
-router.get(
-  '/me',
-  authMiddleware,
-  (req, res) => {
-
-    res.json({
-      message: 'Current user',
-      user: req.user
-    });
-
-  }
-);
-
-// ================= OWNERSHIP TEST =================
-
-router.get(
-  "/company/:companyId",
-  authMiddleware,
-  checkOwnership,
-  (req, res) => {
-
-    res.json({
-      message: "هذا بيانات شركتك فقط ✅"
-    });
-
-  }
-);
-
-// ================= ADMIN TEST =================
-
-router.get(
-  "/admin-only",
-  authMiddleware,
-  checkRole("ADMIN"),
-  (req, res) => {
-
-    res.json({
-      message: "Welcome Admin 🔥"
-    });
-
-  }
-);
-
-// ================= CREATE ADMIN =================
-
-router.post(
-  "/create-admin",
-  async (req, res) => {
-
-    try {
-
-      const {
-        name,
-        email,
-        password
-      } = req.body;
-
-      findUserByEmail(
-        email,
-        async (err, user) => {
-
-          if (err) {
-
-            console.error(
-              "DB ERROR:",
-              err
-            );
-
-            return sendError(
-              res,
-              500,
-              "Database error"
-            );
-
-          }
-
-          if (user) {
-
-            return sendError(
-              res,
-              400,
-              "Email already exists"
-            );
-
-          }
-
-          const hashedPassword =
-            await bcrypt.hash(password, 10);
-
-          db.run(
-            `
-            INSERT INTO users
-(
-  name,
-  email,
-  password,
-  role,
-  company_id,
-  status
-)
-VALUES (?, ?, ?, ?, ?, ?)
-            `,
-            [
-  name,
-  email,
-  hashedPassword,
-  "ADMIN",
-  null,
-  "ACTIVE"
-],
-
-            function (err) {
-
-              if (err) {
-
-                if (
-                  isDuplicateEmailError(err)
-                ) {
-
-                  return sendError(
-                    res,
-                    400,
-                    "Email already exists"
-                  );
-
-                }
-
-                console.error(
-                  "Admin insert error:",
-                  err
-                );
-
-                return sendError(
-                  res,
-                  500,
-                  "Error creating admin"
-                );
-
-              }
-
-              sendSuccess(
-                res,
-                "Admin created successfully 🔥",
-                {
-                  admin_id: this.lastID
-                }
-              );
-
-            }
-          );
-
-        }
-      );
-
-    } catch (err) {
-
-      console.error(err);
-
-      sendError(
-        res,
-        500,
-        "Server error"
-      );
-
-    }
-
-  }
-);
-
-// ================= CREATE EMPLOYEE =================
-
-router.post(
-  "/users/employee",
-  authMiddleware,
-  checkRole(["ADMIN", "CLIENT"]),
-  async (req, res) => {
-
-    try {
-
       const {
         name,
         email,
         password,
-        company_id
+        company_name,
+        manager_name,
+        sector_id,
+        country,
+        phone,
+        description,
+        founders
       } = req.body;
 
-      const companyId =
-        req.user.role === "ADMIN"
-          ? company_id
-          : req.user.company_id;
-
-      if (!companyId) {
-
-        return sendError(
-          res,
-          400,
-          "Company is required"
-        );
-
+      if (!email || !password || !company_name) {
+        return sendError(res, 400, 'Missing required fields');
       }
 
-      findUserByEmail(
-        email,
-        async (findErr, existingUser) => {
+      if (phone && !isValidPhone(phone)) {
+        return sendError(res, 400, 'Phone must be exactly 10 digits');
+      }
 
-          if (findErr) {
+      // check existing email
+      const existingUser = await findUserByEmail(email);
 
-            console.error(
-              "DB ERROR:",
-              findErr
-            );
+      if (existingUser) {
+        return sendError(res, 400, 'Email already exists');
+      }
 
-            return sendError(
-              res,
-              500,
-              "Database error"
-            );
+      const otp = generateOTP();
 
-          }
+      // Save registration data with logo filename
+      const payload = {
+        ...req.body,
+        logo_url: req.files?.logo?.[0]?.filename || null,
+      };
 
-          if (existingUser) {
-
-            return sendError(
-              res,
-              400,
-              "Email already exists"
-            );
-
-          }
-
-          const hashedPassword =
-            await bcrypt.hash(password, 10);
-
-          db.run(
-            `
-            INSERT INTO users
-            (
-              name,
-              email,
-              password,
-              role,
-              company_id
-            )
-            VALUES (?, ?, ?, ?, ?)
-            `,
-            [
-              name,
-              email,
-              hashedPassword,
-              "EMPLOYEE",
-              companyId
-            ],
-
-            function (err) {
-
-              if (err) {
-
-                if (
-                  isDuplicateEmailError(err)
-                ) {
-
-                  return sendError(
-                    res,
-                    400,
-                    "Email already exists"
-                  );
-
-                }
-
-                console.error(
-                  "User insert error:",
-                  err
-                );
-
-                return sendError(
-                  res,
-                  500,
-                  "Error creating employee"
-                );
-
-              }
-
-              sendSuccess(
-                res,
-                "Employee created ✅",
-                {
-                  employee_id: this.lastID
-                }
-              );
-
-            }
-          );
-
+      await prisma.otpRequest.deleteMany({
+        where: {
+          email,
+          type: 'REGISTER'
         }
-      );
+      });
+
+      await prisma.otpRequest.create({
+        data: {
+          email,
+          otp,
+          type: 'REGISTER',
+          payload: JSON.stringify(payload),
+          expires_at: new Date(getExpiry()),
+          resend_after: new Date(getResendTime())
+        }
+      });
+
+      try {
+        await sendOTP(email, otp);
+        return sendSuccess(res, "OTP sent", { requiresOTP: true });
+      } catch {
+        return sendError(res, 500, "Email failed");
+      }
 
     } catch (err) {
-
       console.error(err);
-
-      sendError(
-        res,
-        500,
-        "Server error"
-      );
-
+      sendError(res, 500, 'Server error');
     }
-
   }
 );
+
+// ================= VERIFY REGISTER OTP =================
+
+router.post('/verify-register-otp', async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+
+    const record = await prisma.otpRequest.findFirst({
+      where: {
+        email,
+        type: 'REGISTER'
+      }
+    });
+
+    if (!record) {
+      return sendError(res, 404, 'OTP not found');
+    }
+
+    if (record.otp !== otp) {
+      return sendError(res, 400, 'Invalid OTP');
+    }
+
+    if (new Date() > new Date(record.expires_at)) {
+      return sendError(res, 400, 'OTP expired');
+    }
+
+    const data = JSON.parse(record.payload);
+    const hashedPassword = await bcrypt.hash(data.password, 10);
+
+    // Create company
+    const company = await prisma.company.create({
+      data: {
+        name: data.company_name,
+        manager_name: data.manager_name || data.name,
+        country: data.country,
+        sector_id: parseInt(data.sector_id),
+        description: data.description || "",
+        phone: data.phone || "",
+        email: data.email,
+        logo_url: data.logo_url || null,
+        status: "PENDING"
+      }
+    });
+
+    const companyId = company.id;
+
+    // Generate workflow
+    try {
+      await generateWorkflow(companyId, parseInt(data.sector_id));
+      console.log("Workflow generated ✅");
+    } catch (err) {
+      console.error("Workflow generation failed ❌", err);
+    }
+
+    // Send notification to all admins
+    try {
+      const admins = await prisma.user.findMany({
+        where: { role: 'ADMIN' }
+      });
+
+      if (admins.length > 0) {
+        await prisma.notification.createMany({
+          data: admins.map(admin => ({
+            user_id: admin.id,
+            message: `newCompanyRegisteredDesc|${data.company_name}`,
+            type: 'NEW_COMPANY',
+            is_read: 0
+          }))
+        });
+      }
+    } catch (err) {
+      console.error("Failed to notify admins:", err);
+    }
+
+    // Create founders
+    if (data.founders && Array.isArray(data.founders)) {
+      const cleanFounders = data.founders.filter(f => f.trim() !== "");
+      if (cleanFounders.length > 0) {
+        await prisma.founder.createMany({
+          data: cleanFounders.map(founderName => ({
+            company_id: companyId,
+            full_name: founderName
+          }))
+        });
+      }
+    }
+
+    // Create user
+    const user = await prisma.user.create({
+      data: {
+        name: data.name,
+        email: data.email,
+        password: hashedPassword,
+        role: 'CLIENT',
+        company_id: companyId,
+        status: 'ACTIVE'
+      }
+    });
+
+    // Delete OTP record
+    await prisma.otpRequest.delete({
+      where: { id: record.id }
+    });
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        role: 'CLIENT',
+        company_id: companyId
+      },
+      process.env.JWT_SECRET || 'secret_key',
+      { expiresIn: '7d' }
+    );
+
+    return sendSuccess(res, 'Account created', {
+      token,
+      user: {
+        id: user.id,
+        name: data.name,
+        email: data.email,
+        role: 'CLIENT',
+        company_id: companyId
+      }
+    });
+
+  } catch (err) {
+    console.error(err);
+    return sendError(res, 500, 'Server error');
+  }
+});
+
+// ================= LOGIN =================
+
+router.post('/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return sendError(res, 400, 'Email and password are required');
+    }
+
+    const user = await findUserByEmail(email);
+
+    if (!user) {
+      return sendError(res, 401, 'Invalid credentials');
+    }
+
+    if (user.status && user.status.toUpperCase() === 'INACTIVE') {
+      return sendError(res, 403, 'Your account has been deactivated');
+    }
+
+    const isMatch = await bcrypt.compare(password, user.password);
+
+    if (!isMatch) {
+      return sendError(res, 401, 'Invalid credentials');
+    }
+
+    // Generate OTP
+    const otp = generateOTP();
+
+    // Delete old OTP
+    await prisma.otpRequest.deleteMany({
+      where: {
+        email,
+        type: 'LOGIN'
+      }
+    });
+
+    // Save OTP
+    await prisma.otpRequest.create({
+      data: {
+        email,
+        otp,
+        type: 'LOGIN',
+        expires_at: new Date(getExpiry()),
+        resend_after: new Date(getResendTime())
+      }
+    });
+
+    try {
+      await sendOTP(email, otp);
+      return sendSuccess(res, 'OTP sent', { requiresOTP: true });
+    } catch (mailErr) {
+      console.log(mailErr);
+      return sendError(res, 500, 'Email failed');
+    }
+
+  } catch (error) {
+    console.error(error);
+    return sendError(res, 500, 'Server error');
+  }
+});
+
+// ================= VERIFY LOGIN OTP =================
+
+router.post('/verify-login-otp', async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+
+    if (!email || !otp) {
+      return sendError(res, 400, "OTP required");
+    }
+
+    const otpRow = await prisma.otpRequest.findFirst({
+      where: {
+        email,
+        otp,
+        type: 'LOGIN'
+      }
+    });
+
+    if (!otpRow) {
+      return sendError(res, 400, "رمز التحقق غير صحيح");
+    }
+
+    if (new Date(otpRow.expires_at) < new Date()) {
+      return sendError(res, 400, "انتهت صلاحية الرمز");
+    }
+
+    const user = await findUserByEmail(email);
+
+    if (!user) {
+      return sendError(res, 404, "User not found");
+    }
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        role: user.role,
+        company_id: user.company_id
+      },
+      process.env.JWT_SECRET || "secret_key",
+      { expiresIn: "7d" }
+    );
+
+    // Delete OTP record
+    await prisma.otpRequest.deleteMany({
+      where: {
+        email,
+        type: 'LOGIN'
+      }
+    });
+
+    return sendSuccess(res, "Login successful ✅", {
+      token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        company_id: user.company_id
+      }
+    });
+
+  } catch (error) {
+    console.log(error);
+    return sendError(res, 500, "Server error");
+  }
+});
+
+// ================= CURRENT USER =================
+
+router.get('/me', authMiddleware, (req, res) => {
+  res.json({
+    message: 'Current user',
+    user: req.user
+  });
+});
+
+// ================= OWNERSHIP TEST =================
+
+router.get("/company/:companyId", authMiddleware, checkOwnership, (req, res) => {
+  res.json({
+    message: "هذا بيانات شركتك فقط ✅"
+  });
+});
+
+// ================= ADMIN TEST =================
+
+router.get("/admin-only", authMiddleware, checkRole("ADMIN"), (req, res) => {
+  res.json({
+    message: "Welcome Admin 🔥"
+  });
+});
+
+// ================= CREATE ADMIN =================
+
+router.post("/create-admin", async (req, res) => {
+  try {
+    const { name, email, password } = req.body;
+
+    const existingUser = await findUserByEmail(email);
+
+    if (existingUser) {
+      return sendError(res, 400, "Email already exists");
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    const admin = await prisma.user.create({
+      data: {
+        name,
+        email,
+        password: hashedPassword,
+        role: "ADMIN",
+        company_id: null,
+        status: "ACTIVE"
+      }
+    });
+
+    sendSuccess(res, "Admin created successfully 🔥", {
+      admin_id: admin.id
+    });
+
+  } catch (err) {
+    console.error(err);
+    sendError(res, 500, "Server error");
+  }
+});
+
+// ================= CREATE EMPLOYEE =================
+
+router.post("/users/employee", authMiddleware, checkRole(["ADMIN", "CLIENT"]), async (req, res) => {
+  try {
+    const { name, email, password, company_id } = req.body;
+
+    const companyId = req.user.role === "ADMIN"
+      ? company_id
+      : req.user.company_id;
+
+    if (!companyId) {
+      return sendError(res, 400, "Company is required");
+    }
+
+    const existingUser = await findUserByEmail(email);
+
+    if (existingUser) {
+      return sendError(res, 400, "Email already exists");
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    const employee = await prisma.user.create({
+      data: {
+        name,
+        email,
+        password: hashedPassword,
+        role: "EMPLOYEE",
+        company_id: parseInt(companyId)
+      }
+    });
+
+    sendSuccess(res, "Employee created ✅", {
+      employee_id: employee.id
+    });
+
+  } catch (err) {
+    console.error(err);
+    sendError(res, 500, "Server error");
+  }
+});
 
 // ================= GET EMPLOYEES =================
 
-router.get(
-  "/users/employees",
-  authMiddleware,
-  checkRole(["ADMIN", "CLIENT"]),
-  (req, res) => {
-
-    const companyId =
-      req.user.role === "ADMIN"
-        ? req.query.company_id
-        : req.user.company_id;
+router.get("/users/employees", authMiddleware, checkRole(["ADMIN", "CLIENT"]), async (req, res) => {
+  try {
+    const companyId = req.user.role === "ADMIN"
+      ? req.query.company_id
+      : req.user.company_id;
 
     if (!companyId) {
-
-      return sendError(
-        res,
-        400,
-        "Company ID is required"
-      );
-
+      return sendError(res, 400, "Company ID is required");
     }
 
-    db.all(
-      `
-      SELECT
-        id,
-        name,
-        email,
-        role
-      FROM users
-      WHERE company_id = ?
-      AND role = 'EMPLOYEE'
-      `,
-      [companyId],
-
-      (err, rows) => {
-
-        if (err) {
-
-          console.error(
-            "Employees fetch error:",
-            err
-          );
-
-          return sendError(
-            res,
-            500,
-            "Error fetching employees"
-          );
-
-        }
-
-        sendSuccess(
-          res,
-          "Employees fetched successfully",
-          {
-            employees: rows
-          }
-        );
-
+    const employees = await prisma.user.findMany({
+      where: {
+        company_id: parseInt(companyId),
+        role: 'EMPLOYEE'
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true
       }
-    );
+    });
 
+    sendSuccess(res, "Employees fetched successfully", { employees });
+
+  } catch (err) {
+    console.error("Employees fetch error:", err);
+    sendError(res, 500, "Error fetching employees");
   }
-);
+});
 
 // ===== PUT USER =====
-router.put(
-  "/users/:id",
-  authMiddleware,
-  async (req, res) => {
 
-    try {
+router.put("/users/:id", authMiddleware, async (req, res) => {
+  try {
+    const userId = parseInt(req.params.id);
+    const { name, email, password, company_id, status } = req.body;
 
-const { id } = req.params;
+    let finalPassword = undefined;
 
-const {
-  name,
-  email,
-  password,
-  company_id,
-  status
-} = req.body;
+    if (password && password.trim() !== "") {
+      finalPassword = await bcrypt.hash(password, 10);
+    }
 
-let finalPassword = null;
+    await prisma.user.update({
+      where: { id: userId },
+      data: {
+        name,
+        email,
+        ...(finalPassword && { password: finalPassword }),
+        company_id: company_id ? parseInt(company_id) : null,
+        status
+      }
+    });
 
-if (password && password.trim() !== "") {
-  finalPassword = await bcrypt.hash(password, 10);
-}
+    // If user is CLIENT, update company email too
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, company_id: true }
+    });
 
-db.run(
-  `
-  UPDATE users
-  SET
-    name = ?,
-    email = ?,
-    password = COALESCE(?, password),
-    company_id = ?,
-    status = ?
-  WHERE id = ?
-  `,
-  [
-    name,
-    email,
-    finalPassword,
-    company_id,
-    status,
-    id
-  ],
+    if (user && user.role === "CLIENT" && user.company_id) {
+      await prisma.company.update({
+        where: { id: user.company_id },
+        data: { email }
+      });
+    }
 
-function (err) {
-  if (err) {
-    console.error(err);
+    res.json({
+      success: true,
+      message: "User updated successfully"
+    });
 
-    return res.status(500).json({
+  } catch (error) {
+    console.error(error);
+
+    // Handle unique constraint error
+    if (error.code === 'P2002') {
+      return res.status(400).json({
+        success: false,
+        message: "Email already exists"
+      });
+    }
+
+    res.status(500).json({
       success: false,
       message: "Error updating user"
     });
   }
-
-  // إذا كان المستخدم Client حدّث إيميل الشركة أيضاً
-  db.get(
-    `
-    SELECT role, company_id
-    FROM users
-    WHERE id = ?
-    `,
-    [id],
-    (findErr, user) => {
-
-      if (
-        !findErr &&
-        user &&
-        user.role === "CLIENT" &&
-        user.company_id
-      ) {
-        db.run(
-          `
-          UPDATE companies
-          SET email = ?
-          WHERE id = ?
-          `,
-          [email, user.company_id]
-        );
-      }
-
-      res.json({
-        success: true,
-        message: "User updated successfully"
-      });
-
-    }
-  );
-}
-);
-
-    } catch (error) {
-
-      console.error(error);
-
-      res.status(500).json({
-        success: false,
-        message: "Server error"
-      });
-
-    }
-
-  }
-);
-
+});
 
 // ====== DELETE USER =======
-router.delete(
-  "/users/:id",
-  authMiddleware,
-  async (req, res) => {
 
-    try {
+router.delete("/users/:id", authMiddleware, async (req, res) => {
+  try {
+    const userId = parseInt(req.params.id);
 
-      const { id } = req.params;
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, company_id: true }
+    });
 
-      db.get(
-        `
-        SELECT role, company_id
-        FROM users
-        WHERE id = ?
-        `,
-        [id],
-
-        (err, user) => {
-
-          if (err || !user) {
-            return res.status(404).json({
-              success: false,
-              message: "User not found"
-            });
-          }
-
-          // إذا كان Client احذف كل بيانات الشركة أولاً
-          if (user.role === "CLIENT" && user.company_id) {
-
-            const companyId = user.company_id;
-
-            db.run(
-  `
-  DELETE FROM task_documents
-  WHERE company_task_id IN (
-    SELECT id
-    FROM company_tasks
-    WHERE company_id = ?
-  )
-  `,
-  [companyId]
-);
-
-  db.run(
-    `DELETE FROM company_tasks WHERE company_id = ?`,
-    [companyId]
-  ); 
-
-              db.run(
-              `DELETE FROM company_stages WHERE company_id = ?`,
-              [companyId]
-            );
-
-            db.run(
-              `DELETE FROM founders WHERE company_id = ?`,
-              [companyId]
-            );
-
-            db.run(
-              `DELETE FROM companies WHERE id = ?`,
-              [companyId]
-            );
-          }
-
-          // حذف المستخدم
-          db.run(
-            `
-            DELETE FROM users
-            WHERE id = ?
-            `,
-            [id],
-
-            function (deleteErr) {
-
-              if (deleteErr) {
-
-                console.error(deleteErr);
-
-                return res.status(500).json({
-                  success: false,
-                  message: "Error deleting user"
-                });
-
-              }
-
-              res.json({
-                success: true,
-                message: "User deleted successfully"
-              });
-
-            }
-          );
-
-        }
-      );
-
-    } catch (error) {
-
-      console.error(error);
-
-      res.status(500).json({
+    if (!user) {
+      return res.status(404).json({
         success: false,
-        message: "Server error"
+        message: "User not found"
       });
-
     }
 
+    // If CLIENT, delete all company data first
+    if (user.role === "CLIENT" && user.company_id) {
+      const companyId = user.company_id;
+
+      // Delete task documents
+      await prisma.taskDocument.deleteMany({
+        where: {
+          companyTask: {
+            company_id: companyId
+          }
+        }
+      });
+
+      // Delete company tasks
+      await prisma.companyTask.deleteMany({
+        where: { company_id: companyId }
+      });
+
+      // Delete company stages
+      await prisma.companyStage.deleteMany({
+        where: { company_id: companyId }
+      });
+
+      // Delete founders
+      await prisma.founder.deleteMany({
+        where: { company_id: companyId }
+      });
+
+      // Delete company
+      await prisma.company.delete({
+        where: { id: companyId }
+      });
+    }
+
+    // Delete user
+    await prisma.user.delete({
+      where: { id: userId }
+    });
+
+    res.json({
+      success: true,
+      message: "User deleted successfully"
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: "Error deleting user"
+    });
   }
-);
+});
 
 // ===== UPDATE USER STATUS =====
-router.put(
-  "/users/:id/status",
-  authMiddleware,
-  (req, res) => {
 
-    const { id } = req.params;
+router.put("/users/:id/status", authMiddleware, async (req, res) => {
+  try {
+    const userId = parseInt(req.params.id);
     const { status } = req.body;
 
-    db.run(
-      `
-      UPDATE users
-      SET status = ?
-      WHERE id = ?
-      `,
-      [status, id],
+    await prisma.user.update({
+      where: { id: userId },
+      data: { status }
+    });
 
-      function (err) {
+    // Get user info
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { company_id: true, role: true }
+    });
 
-  if (err) {
+    // If CLIENT, update company status too
+    if (user && user.role === "CLIENT" && user.company_id) {
+      await prisma.company.update({
+        where: { id: user.company_id },
+        data: {
+          status: status === "ACTIVE" ? "UNDER_REVIEW" : "DISABLED"
+        }
+      });
+    }
 
-    console.error(err);
+    res.json({
+      success: true,
+      message: "Status updated successfully"
+    });
 
-    return res.status(500).json({
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
       success: false,
       message: "Error updating status"
     });
-
   }
-
-  // جلب معلومات المستخدم
-  db.get(
-    `
-    SELECT company_id, role
-    FROM users
-    WHERE id = ?
-    `,
-    [id],
-    (err2, user) => {
-
-      if (err2 || !user) {
-        return res.json({
-          success: true,
-          message: "Status updated successfully"
-        });
-      }
-
-      // إذا كان CLIENT فقط، غيّر حالة الشركة معه
-      if (user.role === "CLIENT") {
-
-        db.run(
-          `
-          UPDATE companies
-          SET status = ?
-          WHERE id = ?
-          `,
-          [
-            status === "ACTIVE"
-              ? "UNDER_REVIEW"
-              : "DISABLED",
-            user.company_id
-          ]
-        );
-
-      }
-
-      res.json({
-        success: true,
-        message: "Status updated successfully"
-      });
-
-    }
-  );
-
-}
-    );
-  }
-);
+});
 
 // ================= GET ALL USERS (ADMIN) =================
-router.get(
-  "/users",
-  authMiddleware,
 
-  async (req, res) => {
-
-    try {
-
-      db.all(
-        `
-SELECT
-  u.id,
-  u.name,
-  u.email,
-  u.role,
-  u.status,
-  u.company_id,
-  c.name AS company
-FROM users u
-LEFT JOIN companies c
-ON u.company_id = c.id
-ORDER BY u.id DESC
-        `,
-
-        [],
-
-        (err, users) => {
-
-          if (err) {
-
-            console.error(err);
-
-            return res.status(500).json({
-              success: false,
-              message: "Error fetching users"
-            });
-
-          }
-
-          res.json({
-            success: true,
-            users
-          });
-
+router.get("/users", authMiddleware, async (req, res) => {
+  try {
+    const users = await prisma.user.findMany({
+      orderBy: { id: 'desc' },
+      include: {
+        company: {
+          select: { name: true }
         }
-      );
+      }
+    });
 
-    } catch (error) {
+    const formattedUsers = users.map(u => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      role: u.role,
+      status: u.status,
+      company_id: u.company_id,
+      company: u.company?.name
+    }));
 
-      console.error(error);
+    res.json({
+      success: true,
+      users: formattedUsers
+    });
 
-      res.status(500).json({
-        success: false,
-        message: "Server error"
-      });
-
-    }
-
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: "Error fetching users"
+    });
   }
-);
-
+});
 
 // ================ GET ALL COMPANIES ==================
-router.get(
-  "/companies",
-  authMiddleware,
 
-  async (req, res) => {
+router.get("/companies", authMiddleware, async (req, res) => {
+  try {
+    console.log("AUTH COMPANIES ROUTE");
 
-    try {
-      console.log("AUTH COMPANIES ROUTE");
-console.log("DB FILE=", db.filename);
-      db.all(
-  `
-SELECT
-  c.*,
-  s.name_en,
-  s.name_ar,
+    const companies = await prisma.company.findMany({
+      orderBy: { id: 'desc' },
+      include: {
+        sector: {
+          select: { name_en: true, name_ar: true }
+        },
+        companyStages: {
+          select: {
+            status: true,
+            stage: {
+              select: { name: true, stage_order: true }
+            }
+          }
+        }
+      }
+    });
 
-  (
-    SELECT COUNT(*)
-    FROM company_stages cs
-    WHERE cs.company_id = c.id
-    AND cs.status = 'COMPLETED'
-  ) AS completed_stages,
+    const allFounders = await prisma.founder.findMany();
 
-  (
-    SELECT COUNT(*)
-    FROM company_stages cs
-    WHERE cs.company_id = c.id
-  ) AS total_stages,
+    const formattedCompanies = companies.map(c => {
+      const completedStages = c.companyStages.filter(cs => cs.status === 'COMPLETED').length;
+      const totalStages = c.companyStages.length;
+      const currentStage = c.companyStages.find(cs => cs.status === 'IN_PROGRESS');
 
-  (
-    SELECT st.name
-    FROM company_stages cs
-    JOIN stages st
-    ON cs.stage_id = st.id
-    WHERE cs.company_id = c.id
-    AND cs.status = 'IN_PROGRESS'
-    LIMIT 1
-  ) AS current_stage
+      return {
+        ...c,
+        name_en: c.sector?.name_en,
+        name_ar: c.sector?.name_ar,
+        completed_stages: completedStages,
+        total_stages: totalStages,
+        current_stage: currentStage?.stage?.name || null,
+        founders: allFounders
+          .filter(f => f.company_id === c.id)
+          .map(f => f.full_name)
+      };
+    });
 
-FROM companies c
-LEFT JOIN sectors s
-ON c.sector_id = s.id
+    console.log(formattedCompanies[0]);
 
-ORDER BY c.id DESC
-  `,
-        [],
+    res.json({
+      success: true,
+      companies: formattedCompanies
+    });
 
-       (err, companies) => {
-
-  if (err) {
-
-    console.error(err);
-
-    return res.status(500).json({
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
       success: false,
       message: "Error fetching companies"
     });
-
   }
-
-  db.all(
-    `
-    SELECT
-      company_id,
-      full_name
-    FROM founders
-    `,
-    [],
-    (foundersErr, founders) => {
-
-      if (foundersErr) {
-
-        console.error(foundersErr);
-
-        return res.status(500).json({
-          success: false,
-          message: "Error fetching founders"
-        });
-
-      }
-
-      companies.forEach((company) => {
-
-        company.founders = founders
-          .filter(
-            (f) => f.company_id === company.id
-          )
-          .map(
-            (f) => f.full_name
-          );
-
-      });
-
-      console.log(companies[0]);
-
-      res.json({
-        success: true,
-        companies
-      });
-
-    }
-  );
-
-}
-      );
-
-    } catch (error) {
-
-      console.error(error);
-
-      res.status(500).json({
-        success: false,
-        message: "Server error"
-      });
-
-    }
-
-  }
-);
-
-
+});
 
 // ==== EDIT PASSWORD ADMIN ====
-router.put(
-  "/change-password",
-  authMiddleware,
 
-  async (req, res) => {
+router.put("/change-password", authMiddleware, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { currentPassword, newPassword } = req.body;
 
-    try {
+    const user = await prisma.user.findUnique({
+      where: { id: userId }
+    });
 
-      const userId = req.user.id;
-
-      const {
-        currentPassword,
-        newPassword
-      } = req.body;
-
-      db.get(
-        `
-        SELECT *
-        FROM users
-        WHERE id = ?
-        `,
-        [userId],
-
-async (err, user) => {
-          if (err) {
-
-            return res.status(500).json({
-              success: false,
-              message: "Server error"
-            });
-
-          }
-
-          if (!user) {
-
-            return res.status(404).json({
-              success: false,
-              message: "User not found"
-            });
-
-          }
-
-const isMatch = await bcrypt.compare(
-  currentPassword,
-  user.password
-);
-
-if (!isMatch) {
-
-  return res.status(400).json({
-    success: false,
-    message: "Current password is incorrect"
-  });
-
-}
-
-const hashedPassword = await bcrypt.hash(
-  newPassword,
-  10
-);
-
-db.run(
-  `
-  UPDATE users
-  SET password = ?
-  WHERE id = ?
-  `,
-  [hashedPassword, userId],
-
-  function (updateErr) {
-
-    if (updateErr) {
-
-      return res.status(500).json({
+    if (!user) {
+      return res.status(404).json({
         success: false,
-        message: "Error updating password"
+        message: "User not found"
       });
-
     }
+
+    const isMatch = await bcrypt.compare(currentPassword, user.password);
+
+    if (!isMatch) {
+      return res.status(400).json({
+        success: false,
+        message: "Current password is incorrect"
+      });
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+
+    await prisma.user.update({
+      where: { id: userId },
+      data: { password: hashedPassword }
+    });
 
     res.json({
       success: true,
       message: "Password updated successfully"
     });
 
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: "Server error"
+    });
   }
-);
-
-        }
-      );
-
-    } catch (error) {
-
-      console.error(error);
-
-      res.status(500).json({
-        success: false,
-        message: "Server error"
-      });
-
-    }
-
-  }
-);
+});
 
 // ================= LOGOUT =================
 
-router.post(
-  "/logout",
-  (req, res) => {
+router.post("/logout", (req, res) => {
+  res.json({
+    message: "Logged out successfully 👋"
+  });
+});
 
-    res.json({
-      message: "Logged out successfully 👋"
+// ================= FORGOT PASSWORD =================
+
+router.post("/forgot-password", async (req, res) => {
+  try {
+    const { email } = req.body;
+
+    const user = await findUserByEmail(email);
+
+    if (!user) {
+      return sendError(res, 404, "Email not found");
+    }
+
+    const otp = generateOTP();
+
+    await prisma.otpRequest.deleteMany({
+      where: {
+        email,
+        type: 'RESET_PASSWORD'
+      }
     });
 
+    await prisma.otpRequest.create({
+      data: {
+        email,
+        otp,
+        type: 'RESET_PASSWORD',
+        expires_at: new Date(getExpiry()),
+        resend_after: new Date(getResendTime())
+      }
+    });
+
+    await sendOTP(email, otp);
+
+    return sendSuccess(res, "OTP sent", { requiresOTP: true });
+
+  } catch (err) {
+    console.error(err);
+    sendError(res, 500, "Server error");
   }
-  );
-
-  router.post(
-'/verify-register-otp',
-
-async (
-req,
-res
-) => {
-
-try {
-
-const {
-email,
-otp
-} =
-req.body;
-
-db.get(
-`
-SELECT *
-FROM otp_requests
-WHERE email = ?
-AND type =
-'REGISTER'
-`,
-[email],
-
-async (
-err,
-record
-) => {
-
-if (
-err
-||
-!record
-) {
-
-return sendError(
-res,
-404,
-'OTP not found'
-);
-
-}
-
-if (
-record.otp
-!== otp
-) {
-
-return sendError(
-res,
-400,
-'Invalid OTP'
-);
-
-}
-
-if (
-new Date()
->
-new Date(
-record.expires_at
-)
-) {
-
-return sendError(
-res,
-400,
-'OTP expired'
-);
-
-}
-
-const data =
-JSON.parse(
-record.payload
-);
-
-const hashedPassword =
-await bcrypt.hash(
-data.password,
-10
-);
-
-// رجعنا للكود القديم
-// إنشاء الشركة
-
-db.run(
-`
-INSERT INTO companies
-(
-name,
-manager_name,
-country,
-sector_id,
-description,
-phone,
-email,
-logo_url,
-status
-)
-VALUES
-(
-?,
-?,
-?,
-?,
-?,
-?,
-?,
-?,
-?
-)
-`,
-[
-  data.company_name,
-  data.manager_name || data.name,
-  data.country,
-  data.sector_id,
-  data.description || "",
-  data.phone || "",
-  data.email,
-  data.logo_url || null,
-  "PENDING"
-],
-
-function (
-companyErr
-) {
-
-if (
-companyErr
-) {
-
-return sendError(
-res,
-500,
-'Company error'
-);
-
-}
-
-const companyId =
-this.lastID;
-
-generateWorkflow(
-companyId,
-data.sector_id
-);
-
-db.run(
-`
-INSERT INTO users
-(
-name,
-email,
-password,
-role,
-company_id,
-status
-)
-VALUES
-(
-?,
-?,
-?,
-?,
-?,
-?
-)
-`,
-[
-data.name,
-
-data.email,
-
-hashedPassword,
-
-"CLIENT",
-
-companyId,
-
-"ACTIVE"
-],
-
-function (
-userErr
-) {
-
-if (
-userErr
-) {
-
-return sendError(
-res,
-500,
-'User error'
-);
-
-}
-
-db.run(
-`
-DELETE
-FROM otp_requests
-WHERE id = ?
-`,
-[
-record.id
-]
-);
-
-const token =
-jwt.sign(
-
-{
-
-id:
-this.lastID,
-
-role:
-'CLIENT',
-
-company_id:
-companyId
-
-},
-
-process.env.JWT_SECRET
-||
-'secret_key',
-
-{
-
-expiresIn:
-'7d'
-
-}
-
-);
-
-return sendSuccess(
-res,
-'Account created',
-{
-
-token,
-
-user: {
-
-id: this.lastID,
-
-name: data.name,
-
-email: data.email,
-
-role: "CLIENT",
-
-company_id: companyId
-
-}
-
-}
-
-);
-
-}
-
-);
-
-}
-
-);
-
-}
-
-);
-
-}
-
-catch {
-
-return sendError(
-res,
-500,
-'Server error'
-);
-
-}
-
-}
-);
-
-router.post(
-"/forgot-password",
-
-async (req, res) => {
-
-const { email } = req.body;
-
-findUserByEmail(
-email,
-
-async (err, user) => {
-
-if (err || !user) {
-
-return sendError(
-res,
-404,
-"Email not found"
-);
-
-}
-
-const otp =
-generateOTP();
-
-db.run(
-`
-DELETE FROM otp_requests
-WHERE email = ?
-AND type = 'RESET_PASSWORD'
-`,
-[
-email
-]
-);
-
-db.run(
-`
-INSERT INTO otp_requests
-(
-email,
-otp,
-type,
-expires_at,
-resend_after
-)
-VALUES
-(
-?,
-?,
-?,
-?,
-?
-)
-`,
-[
-email,
-otp,
-"RESET_PASSWORD",
-getExpiry(),
-getResendTime()
-]
-);
-
-await sendOTP(
-email,
-otp
-);
-
-return sendSuccess(
-res,
-"OTP sent",
-{
-requiresOTP: true
-}
-);
-
-}
-
-);
-
-}
-);
-router.post(
-"/reset-password",
-
-async (
-req,
-res
-) => {
-
-const {
-email,
-otp,
-password
-} =
-req.body;
-
-db.get(
-`
-SELECT *
-FROM otp_requests
-WHERE email = ?
-AND type =
-'RESET_PASSWORD'
-`,
-[email],
-
-async (
-err,
-record
-) => {
-
-if (
-!record
-) {
-
-return sendError(
-res,
-404,
-"OTP not found"
-);
-
-}
-
-if (
-record.otp
-!== otp
-) {
-
-return sendError(
-res,
-400,
-"Invalid OTP"
-);
-
-}
-
-const hashed =
-await bcrypt.hash(
-password,
-10
-);
-
-db.run(
-`
-UPDATE users
-SET password = ?
-WHERE email = ?
-`,
-[
-hashed,
-email
-]
-);
-
-db.run(
-`
-DELETE FROM otp_requests
-WHERE id = ?
-`,
-[
-record.id
-]
-);
-
-return sendSuccess(
-res,
-"Password updated"
-);
-
-}
-
-);
-
-}
-);
+});
+
+// ================= RESET PASSWORD =================
+
+router.post("/reset-password", async (req, res) => {
+  try {
+    const { email, otp, password } = req.body;
+
+    const record = await prisma.otpRequest.findFirst({
+      where: {
+        email,
+        type: 'RESET_PASSWORD'
+      }
+    });
+
+    if (!record) {
+      return sendError(res, 404, "OTP not found");
+    }
+
+    if (record.otp !== otp) {
+      return sendError(res, 400, "Invalid OTP");
+    }
+
+    const hashed = await bcrypt.hash(password, 10);
+
+    await prisma.user.update({
+      where: { email },
+      data: { password: hashed }
+    });
+
+    await prisma.otpRequest.delete({
+      where: { id: record.id }
+    });
+
+    return sendSuccess(res, "Password updated");
+
+  } catch (err) {
+    console.error(err);
+    sendError(res, 500, "Server error");
+  }
+});
 
 console.log("END OF AUTH FILE");
 module.exports = router;

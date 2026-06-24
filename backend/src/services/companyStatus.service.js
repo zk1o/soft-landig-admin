@@ -1,82 +1,66 @@
-const db = require("../db");
+const prisma = require('../../prisma/prisma');
 
-const updateCompanyStatus = (companyId) => {
-  return new Promise((resolve, reject) => {
-
-    db.all(
-      `
-SELECT
-  cs.status,
-  s.workflow_phase
-FROM company_stages cs
-JOIN stages s
-  ON cs.stage_id = s.id
-WHERE cs.company_id = ?
-      `,
-      [companyId],
-      (err, stages) => {
-
-        if (err) {
-          return reject(err);
+const updateCompanyStatus = async (companyId) => {
+  try {
+    const stages = await prisma.companyStage.findMany({
+      where: { company_id: companyId },
+      include: {
+        stage: {
+          select: {
+            workflow_status: true
+          }
         }
-
-        if (!stages.length) {
-          return resolve();
-        }
-
-    
-
-       // جميع المراحل مكتملة
-const allCompleted = stages.every(
-  (stage) => stage.status === "COMPLETED"
-);
-
-if (allCompleted) {
-  db.run(
-    `
-    UPDATE companies
-    SET status = 'APPROVED'
-    WHERE id = ?
-    `,
-    [companyId]
-  );
-
-  return resolve();
-}
-
-// المرحلة النشطة الحالية
-const activeStage = stages.find(
-  (stage) => stage.status === "IN_PROGRESS"
-);
-
-if (activeStage) {
-
-  let companyStatus = "IN_PROGRESS";
-
-  if (activeStage.workflow_phase === "REGISTRATION") {
-    companyStatus = "PENDING";
-  } else if (activeStage.workflow_phase === "UNDER_REVIEW") {
-    companyStatus = "UNDER_REVIEW";
-  } else if (activeStage.workflow_phase === "PROCESSING") {
-    companyStatus = "IN_PROGRESS";
-  } else if (activeStage.workflow_phase === "FINAL_APPROVAL") {
-    companyStatus = "APPROVED";
-  }
-
-  db.run(
-    `
-    UPDATE companies
-    SET status = ?
-    WHERE id = ?
-    `,
-    [companyStatus, companyId]
-  );
-}
-
-resolve();
       }
+    });
+
+    if (!stages.length) {
+      return;
+    }
+
+    // جميع المراحل مكتملة
+    const allCompleted = stages.every(
+      (stage) => stage.status === "COMPLETED"
     );
-  });
+
+    if (allCompleted) {
+      await prisma.company.update({
+        where: { id: companyId },
+        data: { status: 'APPROVED' }
+      });
+
+      return;
+    }
+
+    // المرحلة النشطة الحالية
+    const activeStage = stages.find(
+      (stage) => stage.status === "IN_PROGRESS"
+    );
+
+    if (activeStage) {
+      let companyStatus = "IN_PROGRESS";
+
+      const workflowPhase = activeStage.stage?.workflow_status;
+
+      if (workflowPhase === "REGISTRATION") {
+        companyStatus = "PENDING";
+      } else if (workflowPhase === "UNDER_REVIEW") {
+        companyStatus = "UNDER_REVIEW";
+      } else if (workflowPhase === "PROCESSING") {
+        companyStatus = "IN_PROGRESS";
+      } else if (workflowPhase === "FINAL_APPROVAL") {
+        companyStatus = "APPROVED";
+      }
+
+      await prisma.company.update({
+        where: { id: companyId },
+        data: { status: companyStatus }
+      });
+    }
+
+  } catch (error) {
+    console.error('Update company status error:', error);
+    throw error;
+  }
 };
 
 module.exports = {

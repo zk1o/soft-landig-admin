@@ -1,7 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const upload = require("../middleware/upload");
-const db = require('../db');
+const prisma = require('../../prisma/prisma');
 const authMiddleware = require("../middleware/authMiddleware");
 const checkOwnership = require("../middleware/ownership");
 
@@ -17,892 +17,586 @@ const {
 } = require("../controllers/company.controller");
 
 // CREATE
-router.post(
-  "/",
-  authMiddleware,
-  createCompany
-);
+router.post("/", authMiddleware, createCompany);
 
+// ASSIGN EMPLOYEE
+router.put('/assign/:id', authMiddleware, async (req, res) => {
+  try {
+    // L-02: only ADMIN may reassign companies to employees
+    if (req.user.role !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied'
+      });
+    }
 
-router.put('/assign/:id', authMiddleware, (req, res) => {
+    const companyId = parseInt(req.params.id);
+    const { assigned_employee_id } = req.body;
 
-  // L-02: only ADMIN may reassign companies to employees
-  if (req.user.role !== 'ADMIN') {
-    return res.status(403).json({
+    await prisma.company.update({
+      where: { id: companyId },
+      data: { assigned_employee_id: assigned_employee_id || null }
+    });
+
+    res.json({
+      success: true,
+      message: 'Employee assigned'
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
       success: false,
-      message: 'Access denied'
+      error: error.message
     });
   }
-
-  const { id } = req.params;
-  const { assigned_employee_id } = req.body;
-
-  db.run(
-    `
-    UPDATE companies
-    SET assigned_employee_id = ?
-    WHERE id = ?
-    `,
-    [assigned_employee_id, id],
-    function(err) {
-
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          error: err.message
-        });
-      }
-
-      res.json({
-        success: true,
-        message: 'Employee assigned'
-      });
-
-    }
-  );
-
 });
 
 // UPDATE COMPANY
-router.put(
-  "/:id",
-  authMiddleware,
-  updateCompany
-);
+router.put("/:id", authMiddleware, updateCompany);
 
 // SUBMIT COMPANY
-router.put(
-  "/:id/submit",
-  authMiddleware,
-  checkOwnership,
-  submitCompany
-);
+router.put("/:id/submit", authMiddleware, checkOwnership, submitCompany);
 
 // GET ALL COMPANIES
-router.get(
-  "/",
-  authMiddleware,
-  getAllCompanies
-);
+router.get("/", authMiddleware, getAllCompanies);
 
 // APPROVE COMPANY
-router.put(
-  "/:id/approve",
-  authMiddleware,
-  approveCompany
-);
+router.put("/:id/approve", authMiddleware, approveCompany);
 
 // REJECT COMPANY
-router.put(
-  "/:id/reject",
-  authMiddleware,
-  rejectCompany
-);
+router.put("/:id/reject", authMiddleware, rejectCompany);
 
 // NEEDS COMPLETION
-router.put(
-  "/:id/needs-completion",
-  authMiddleware,
-  needsCompletionCompany
-);
+router.put("/:id/needs-completion", authMiddleware, needsCompletionCompany);
 
 // 📌 GET COMPANY STAGES
-router.get(
-  '/:companyId/stages',
-  authMiddleware,
-  (req, res) => {
+router.get('/:companyId/stages', authMiddleware, async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.companyId);
 
-    const { companyId } = req.params;
-
-    db.all(
-      `
-SELECT
-  cs.*,
-  s.name AS stage_name,
-  COALESCE(s.name_ar, s.name) AS stage_name_ar
-FROM company_stages cs
-JOIN stages s
-ON cs.stage_id = s.id
-      WHERE cs.company_id = ?
-      ORDER BY s.stage_order ASC
-      `,
-      [companyId],
-      (err, rows) => {
-
-if (err) {
-
-  return res.status(500).json({
-    success: false,
-    error: JSON.stringify(err),
-    message: err.message
-  });
-
-}
-
-        res.json({
-          success: true,
-          stages: rows
-        });
-
-      }
-    );
-
-  }
-);
-
-// 📌 GET COMPANY TASKS
-router.get(
-  '/:companyId/tasks',
-  authMiddleware,
-  (req, res) => {
-
-    const { companyId } = req.params;
-
-    db.all(
-      `
-SELECT
-  ct.*,
-  t.title,
-  t.title_ar
-FROM company_tasks ct
-JOIN tasks t
-ON ct.task_id = t.id
-      WHERE ct.company_id = ?
-      `,
-      [companyId],
-      (err, rows) => {
-
-       if (err) {
-
-  return res.status(500).json({
-    success: false,
-    error: JSON.stringify(err),
-    message: err.message
-  });
-
-}
-console.log("COMPANY TASKS:");
-console.log(rows);
-        res.json({
-          success: true,
-          tasks: rows
-        });
-
-      }
-    );
-
-  }
-);
-
-
-router.get(
-  "/:companyId/progress",
-  authMiddleware,
-  (req, res) => {
-
-    const { companyId } = req.params;
-
-    db.all(
-      `
-      SELECT *
-      FROM company_stages cs
-      JOIN stages s
-      ON cs.stage_id = s.id
-      WHERE cs.company_id = ?
-      `,
-      [companyId],
-      (err, stages) => {
-
-        if (err) {
-
-          console.log(err);
-
-          return res.status(500).json({
-            message: "Error calculating progress"
-          });
-
+    const stages = await prisma.companyStage.findMany({
+      where: { company_id: companyId },
+      orderBy: {
+        stage: {
+          stage_order: 'asc'
         }
-
-const totalStages =
-  stages.length;
-
-const completedStages =
-  stages.filter(
-    (stage) =>
-      stage.status === "COMPLETED"
-  ).length;
-
-const progress =
-  totalStages === 0
-    ? 0
-    : Math.round(
-        (completedStages / totalStages)
-        * 100
-      );
-
-        res.json({
-
-          progress
-
-        });
-
+      },
+      include: {
+        stage: {
+          select: {
+            name: true,
+            name_ar: true,
+            stage_order: true
+          }
+        }
       }
-    );
-
-  }
-);
-
-router.post(
-  "/tasks/:taskId/upload",
-  authMiddleware,
-  upload.array("files"),
-  (req, res) => {
-
-console.log("UPLOAD ROUTE HIT");
-console.log("TASK ID =", req.params.taskId);
-    try {
-
-      const { taskId } = req.params;
-      const requiredDocumentNames =
-  req.body.required_document_name || [];
-
-const documentNames = Array.isArray(requiredDocumentNames)
-  ? requiredDocumentNames
-  : [requiredDocumentNames];
-
-console.log("TASK ID =", taskId);
-console.log("USER =", req.user);
-
-      if (!req.files || req.files.length === 0) {
-
-        return res.status(400).json({
-          message: "File is required"
-        });
-
-      }
-
-req.files.forEach((file, index) => {
-
-  const fileUrl =
-    `http://localhost:3000/uploads/${file.filename}`;
-
-  const documentName =
-    documentNames[index] || null;
-
-  db.get(
-    `
-    SELECT id
-    FROM task_documents
-    WHERE company_task_id = ?
-      AND required_document_name = ?
-    `,
-    [taskId, documentName],
-    (err, existing) => {
-
-      if (existing) {
-
-        db.run(
-          `
-          UPDATE task_documents
-          SET
-            file_name = ?,
-            file_url = ?,
-            uploaded_by = ?,
-            uploaded_at = CURRENT_TIMESTAMP,
-            status = 'PENDING',
-            rejection_reason = NULL,
-            reviewed_by = NULL,
-            reviewed_at = NULL
-          WHERE id = ?
-          `,
-          [
-            file.originalname,
-            fileUrl,
-            req.user.id,
-            existing.id
-          ]
-        );
-
-      } else {
-
-        db.run(
-          `
-          INSERT INTO task_documents (
-            company_task_id,
-            file_name,
-            file_url,
-            uploaded_by,
-            required_document_name
-          )
-          VALUES (?, ?, ?, ?, ?)
-          `,
-          [
-            taskId,
-            file.originalname,
-            fileUrl,
-            req.user.id,
-            documentName
-          ]
-        );
-
-      }
-
-    }
-  );
-
-});
-
-db.run(
-  `
-  UPDATE company_tasks
-  SET status = 'UNDER_REVIEW'
-  WHERE id = ?
-  `,
-  [taskId]
-);
-
-db.all(
-  `
-  SELECT id
-  FROM users
-  WHERE role = 'ADMIN'
-  `,
-  [],
-  (err, admins) => {
-
-    if (err || !admins) return;
-
-    admins.forEach((admin) => {
-
-      db.run(
-        `
-        INSERT INTO notifications
-        (
-          user_id,
-          message,
-          type,
-          is_read
-        )
-        VALUES (?, ?, ?, 0)
-        `,
-        [
-          admin.id,
-          `documentUploadedDesc|${req.user.company_name}`,
-          "DOCUMENT"
-        ]
-      );
-
     });
 
-  }
-);
-
-return res.json({
-  message: "Files uploaded successfully",
-  filesCount: req.files.length
-});
-
-    } catch (error) {
-
-      console.log(error);
-
-      res.status(500).json({
-        message: "Server error"
-      });
-
-    }
-
-  }
-);
-
-router.get("/tasks/:id", (req, res) => {
-
-  const taskId = req.params.id;
-
-  db.get(
-    `
-SELECT
-  company_tasks.*,
-  tasks.title,
-  tasks.title_ar,
-  tasks.description,
-  tasks.description_ar,
-  tasks.task_type
-FROM company_tasks
-JOIN tasks
-ON company_tasks.task_id = tasks.id
-WHERE company_tasks.id = ?
-    `,
-    [taskId],
-    (err, row) => {
-
-      if (err) {
-        return res.status(500).json(err);
-      }
-
-      if (!row) {
-        return res.status(404).json({
-          message: "Task not found",
-        });
-      }
-
-console.log(row);
-
-db.all(
-  `
-SELECT
-  trd.document_name,
-  trd.document_name_ar,
-  td.status,
-  td.rejection_reason
-FROM task_required_documents trd
-LEFT JOIN task_documents td
-  ON td.required_document_name = trd.document_name
- AND td.company_task_id = ?
-WHERE trd.task_id = ?
-  `,
-  [
-  row.id,      // company_task_id
-  row.task_id  // task_id
-],
-
-  (err, docs) => {
-
-    if (err) {
-      return res.status(500).json({
-        message: "Error fetching documents"
-      });
-    }
-
-res.json({
-  id: row.id,
-
-  title: row.title,
-  title_ar: row.title_ar,
-
-  status: row.status,
-
-  description:
-    row.description ||
-    "Complete all required documents for this task.",
-
-  description_ar: row.description_ar,
-
-  requiredDocuments:
-    row.task_type === "file"
-      ? [{
-          document_name: row.title,
-          document_name_ar: row.title_ar,
-          status: row.status,
-          rejection_reason: null
-        }]
-      : docs.map((d) => ({
-  document_name: d.document_name,
-  document_name_ar: d.document_name_ar,
-  status: d.status || "PENDING",
-  rejection_reason: d.rejection_reason
-}))
-});
-
-  }
-);
-
-}
-);
-});
-router.post(
-  "/tasks/upload",
-  upload.array("files"),
-  (req, res) => {
-
-    if (!req.files || req.files.length === 0) {
-
-      return res.status(400).json({
-        message: "No file uploaded",
-      });
-
-    }
-
-    const companyTaskId =
-      req.body.company_task_id;
-
-req.files.forEach((file, index) => {
-
-  db.run(
-    `
-    INSERT INTO task_documents (
-      company_task_id,
-      file_name,
-      file_url,
-      required_document_name
-    )
-    VALUES (?, ?, ?, ?)
-    `,
-    [
-      companyTaskId,
-      file.originalname,
-      `/uploads/${file.filename}`,
-      req.body.required_document_name[index]
-    ]
-  );
-
-});
+    const formattedStages = stages.map(s => ({
+      ...s,
+      stage_name: s.stage.name,
+      stage_name_ar: s.stage.name_ar || s.stage.name
+    }));
 
     res.json({
-      message:
-        "Files uploaded successfully",
-      filesCount: req.files.length,
+      success: true,
+      stages: formattedStages
     });
 
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      error: JSON.stringify(error),
+      message: error.message
+    });
   }
-);
+});
 
-router.put(
-  "/tasks/:id/status",
-  authMiddleware,
-  (req, res) => {
+// 📌 GET COMPANY TASKS
+router.get('/:companyId/tasks', authMiddleware, async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.companyId);
 
-    const taskId = req.params.id;
+    const tasks = await prisma.companyTask.findMany({
+      where: { company_id: companyId },
+      include: {
+        task: {
+          select: {
+            title: true,
+            title_ar: true
+          }
+        }
+      }
+    });
 
+    console.log("COMPANY TASKS:");
+    console.log(tasks);
+
+    res.json({
+      success: true,
+      tasks
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      error: JSON.stringify(error),
+      message: error.message
+    });
+  }
+});
+
+// GET COMPANY PROGRESS
+router.get("/:companyId/progress", authMiddleware, async (req, res) => {
+  try {
+    const companyId = parseInt(req.params.companyId);
+
+    const stages = await prisma.companyStage.findMany({
+      where: { company_id: companyId },
+      include: {
+        stage: {
+          select: { stage_order: true }
+        }
+      }
+    });
+
+    const totalStages = stages.length;
+    const completedStages = stages.filter(s => s.status === "COMPLETED").length;
+    const progress = totalStages === 0 ? 0 : Math.round((completedStages / totalStages) * 100);
+
+    res.json({ progress });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      message: "Error calculating progress"
+    });
+  }
+});
+
+// 📌 UPLOAD TASK DOCUMENTS
+router.post("/tasks/:taskId/upload", authMiddleware, upload.array("files"), async (req, res) => {
+  try {
+    console.log("UPLOAD ROUTE HIT");
+    console.log("TASK ID =", req.params.taskId);
+    
+    const taskId = parseInt(req.params.taskId);
+    const requiredDocumentNames = req.body.required_document_name || [];
+    const documentNames = Array.isArray(requiredDocumentNames) ? requiredDocumentNames : [requiredDocumentNames];
+
+    console.log("TASK ID =", taskId);
+    console.log("USER =", req.user);
+
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({
+        message: "File is required"
+      });
+    }
+
+    for (let i = 0; i < req.files.length; i++) {
+      const file = req.files[i];
+      const fileUrl = `http://localhost:3000/uploads/${file.filename}`;
+      const documentName = documentNames[i] || null;
+
+      const existing = await prisma.taskDocument.findFirst({
+        where: {
+          company_task_id: taskId,
+          required_document_name: documentName
+        }
+      });
+
+      if (existing) {
+        await prisma.taskDocument.update({
+          where: { id: existing.id },
+          data: {
+            file_name: file.originalname,
+            file_url: fileUrl,
+            uploaded_by: req.user.id,
+            uploaded_at: new Date(),
+            status: 'PENDING',
+            rejection_reason: null,
+            reviewed_by: null,
+            reviewed_at: null
+          }
+        });
+      } else {
+        await prisma.taskDocument.create({
+          data: {
+            company_task_id: taskId,
+            file_name: file.originalname,
+            file_url: fileUrl,
+            uploaded_by: req.user.id,
+            required_document_name: documentName
+          }
+        });
+      }
+    }
+
+    // Update task status
+    await prisma.companyTask.update({
+      where: { id: taskId },
+      data: { status: 'UNDER_REVIEW' }
+    });
+
+    // Notify admins
+    const admins = await prisma.user.findMany({
+      where: { role: 'ADMIN' }
+    });
+
+    if (admins.length > 0) {
+      await prisma.notification.createMany({
+        data: admins.map(admin => ({
+          user_id: admin.id,
+          message: `documentUploadedDesc|${req.user.company_name}`,
+          type: 'DOCUMENT',
+          is_read: 0
+        }))
+      });
+    }
+
+    return res.json({
+      message: "Files uploaded successfully",
+      filesCount: req.files.length
+    });
+
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({
+      message: "Server error"
+    });
+  }
+});
+
+// GET TASK DETAILS
+router.get("/tasks/:id", async (req, res) => {
+  try {
+    const taskId = parseInt(req.params.id);
+
+    const row = await prisma.companyTask.findUnique({
+      where: { id: taskId },
+      include: {
+        task: {
+          select: {
+            title: true,
+            title_ar: true,
+            description: true,
+            description_ar: true,
+            task_type: true
+          }
+        }
+      }
+    });
+
+    if (!row) {
+      return res.status(404).json({
+        message: "Task not found"
+      });
+    }
+
+    console.log(row);
+
+    const docs = await prisma.$queryRaw`
+      SELECT
+        trd.document_name,
+        trd.document_name_ar,
+        td.status,
+        td.rejection_reason
+      FROM task_required_documents trd
+      LEFT JOIN task_documents td
+        ON td.required_document_name = trd.document_name
+        AND td.company_task_id = ${row.id}
+      WHERE trd.task_id = ${row.task_id}
+    `;
+
+    res.json({
+      id: row.id,
+      title: row.task.title,
+      title_ar: row.task.title_ar,
+      status: row.status,
+      description: row.task.description || "Complete all required documents for this task.",
+      description_ar: row.task.description_ar,
+      requiredDocuments: row.task.task_type === "file"
+        ? [{
+            document_name: row.task.title,
+            document_name_ar: row.task.title_ar,
+            status: row.status,
+            rejection_reason: null
+          }]
+        : docs.map(d => ({
+            document_name: d.document_name,
+            document_name_ar: d.document_name_ar,
+            status: d.status || "PENDING",
+            rejection_reason: d.rejection_reason
+          }))
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json(error);
+  }
+});
+
+// BULK UPLOAD (legacy route)
+router.post("/tasks/upload", upload.array("files"), async (req, res) => {
+  try {
+    if (!req.files || req.files.length === 0) {
+      return res.status(400).json({
+        message: "No file uploaded"
+      });
+    }
+
+    const companyTaskId = parseInt(req.body.company_task_id);
+    const requiredDocumentNames = req.body.required_document_name || [];
+
+    for (let i = 0; i < req.files.length; i++) {
+      const file = req.files[i];
+      await prisma.taskDocument.create({
+        data: {
+          company_task_id: companyTaskId,
+          file_name: file.originalname,
+          file_url: `/uploads/${file.filename}`,
+          required_document_name: requiredDocumentNames[i] || null
+        }
+      });
+    }
+
+    res.json({
+      message: "Files uploaded successfully",
+      filesCount: req.files.length
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      message: "Server error"
+    });
+  }
+});
+
+// UPDATE TASK STATUS
+router.put("/tasks/:id/status", authMiddleware, async (req, res) => {
+  try {
+    const taskId = parseInt(req.params.id);
     const { status } = req.body;
 
-    db.run(
-      `
-      UPDATE company_tasks
-      SET status = ?
-      WHERE id = ?
-      `,
-      [status, taskId],
-      function (err) {
+    await prisma.companyTask.update({
+      where: { id: taskId },
+      data: { status }
+    });
 
-        if (err) {
+    // Fetch current task
+    const task = await prisma.companyTask.findUnique({
+      where: { id: taskId }
+    });
 
-          return res.status(500).json(err);
+    if (!task) {
+      return res.status(500).json({
+        message: "Task fetch failed"
+      });
+    }
 
-        }
+    // Check remaining tasks in same stage
+    const tasks = await prisma.companyTask.findMany({
+      where: { company_stage_id: task.company_stage_id }
+    });
 
-        // 🔥 fetch current task
-        db.get(
-          `
-          SELECT *
-          FROM company_tasks
-          WHERE id = ?
-          `,
-          [taskId],
-          (err, task) => {
+    const allCompleted = tasks.every(t => t.status === "COMPLETED");
 
-            if (err || !task) {
+    // If all completed
+    if (allCompleted) {
+      // Complete stage
+      await prisma.companyStage.update({
+        where: { id: task.company_stage_id },
+        data: { status: 'COMPLETED' }
+      });
 
-              return res.status(500).json({
-                message: "Task fetch failed"
-              });
+      // Find next stage
+      const currentStage = await prisma.companyStage.findUnique({
+        where: { id: task.company_stage_id },
+        include: { stage: { select: { stage_order: true } } }
+      });
 
+      const nextStage = await prisma.companyStage.findFirst({
+        where: {
+          company_id: task.company_id,
+          stage: {
+            stage_order: {
+              gt: currentStage.stage.stage_order
             }
-
-            // 🔥 check remaining tasks in same stage
-            db.all(
-              `
-              SELECT *
-              FROM company_tasks
-              WHERE company_stage_id = ?
-              `,
-              [task.company_stage_id],
-              (err, tasks) => {
-
-                if (err) {
-
-                  return res.status(500).json(err);
-
-                }
-
-                const allCompleted =
-                  tasks.every(
-                    (t) =>
-                      t.status === "COMPLETED"
-                  );
-
-                // 🔥 if all completed
-                if (allCompleted) {
-
-                  // complete stage
-                  db.run(
-                    `
-                    UPDATE company_stages
-                    SET status = 'COMPLETED'
-                    WHERE id = ?
-                    `,
-                    [task.company_stage_id]
-                  );
-
-                  // open next stage
-                  db.get(
-                    `
-                   SELECT
-                   cs.*,
-                   s.stage_order
-                   FROM company_stages cs
-                   JOIN stages s
-                   ON cs.stage_id = s.id
-                   WHERE cs.company_id = ?
-                   AND s.stage_order >
-                   (
-                   SELECT s2.stage_order
-                   FROM company_stages cs2
-                   JOIN stages s2
-                   ON cs2.stage_id = s2.id
-                   WHERE cs2.id = ?
-                   )
-                   ORDER BY s.stage_order ASC
-                   LIMIT 1
-                    `,
-                    [
-                      task.company_id,
-                      task.company_stage_id
-                    ],
-(err, nextStage) => {
-
-  if (nextStage) {
-
-    // افتح المرحلة التالية
-    db.run(
-      `
-      UPDATE company_stages
-      SET status = 'IN_PROGRESS'
-      WHERE id = ?
-      `,
-      [nextStage.id]
-    );
-
-  } else {
-
-    // لا توجد مرحلة تالية => جميع المراحل اكتملت
-    db.run(
-      `
-      UPDATE companies
-      SET status = 'APPROVED'
-      WHERE id = ?
-      `,
-      [task.company_id]
-    );
-
-  }
-
-}
-                  );
-                }
-                
-                res.json({
-                  message:
-                    "Task status updated"
-                });
-
-              }
-            );
-
           }
-        );
+        },
+        include: { stage: true },
+        orderBy: { stage: { stage_order: 'asc' } }
+      });
 
+      if (nextStage) {
+        // Open next stage
+        await prisma.companyStage.update({
+          where: { id: nextStage.id },
+          data: { status: 'IN_PROGRESS' }
+        });
+      } else {
+        // No more stages => all completed
+        await prisma.company.update({
+          where: { id: task.company_id },
+          data: { status: 'APPROVED' }
+        });
       }
-    );
+    }
 
+    res.json({
+      message: "Task status updated"
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json(error);
   }
-);
+});
 
-router.put(
-  "/admin/tasks/:id/status",
-  authMiddleware,
-  (req, res) => {
-
+// ADMIN UPDATE TASK STATUS
+router.put("/admin/tasks/:id/status", authMiddleware, async (req, res) => {
+  try {
     // admin only
     if (req.user.role !== "ADMIN") {
-
       return res.status(403).json({
         message: "Access denied"
       });
-
     }
 
-    const taskId = req.params.id;
-
+    const taskId = parseInt(req.params.id);
     const { status } = req.body;
 
-    db.run(
-      `
-      UPDATE company_tasks
-      SET status = ?
-      WHERE id = ?
-      `,
-      [status, taskId],
+    await prisma.companyTask.update({
+      where: { id: taskId },
+      data: { status }
+    });
 
-      function (err) {
+    res.json({
+      message: "Task updated manually ✅"
+    });
 
-        if (err) {
-
-          console.log(err);
-
-          return res.status(500).json({
-            message: "Update failed"
-          });
-
-        }
-
-        res.json({
-
-          message:
-            "Task updated manually ✅"
-
-        });
-
-      }
-    );
-
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({
+      message: "Update failed"
+    });
   }
-);
+});
 
 // ─────────────────────────────────────────────
 // GET COMPANY NOTIFICATIONS
 // ─────────────────────────────────────────────
-router.get(
-  "/notifications",
-  authMiddleware,
-  (req, res) => {
+router.get("/notifications", authMiddleware, async (req, res) => {
+  try {
+    const notifications = await prisma.notification.findMany({
+      where: { user_id: req.user.id },
+      orderBy: { created_at: 'desc' }
+    });
 
-    db.all(
-      `
-      SELECT *
-      FROM notifications
-      WHERE user_id = ?
-      ORDER BY created_at DESC
-      `,
-      [req.user.id],
-      (err, rows) => {
+    res.json({
+      success: true,
+      notifications
+    });
 
-        if (err) {
-          return res.status(500).json({
-            success: false,
-            message: "Failed to fetch notifications"
-          });
-        }
-
-        res.json({
-          success: true,
-          notifications: rows
-        });
-
-      }
-    );
-
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch notifications"
+    });
   }
-);
+});
 
 // ─────────────────────────────────────────────
 // GET COMPANY LICENSES
 // ─────────────────────────────────────────────
-router.get(
-  "/licenses",
-  authMiddleware,
-  (req, res) => {
-    db.all(
-      `
-      SELECT
-        td.id,
-        td.file_name,
-        td.file_url,
-        td.uploaded_at,
-        t.title AS license_name
-      FROM task_documents td
-      JOIN company_tasks ct
-        ON td.company_task_id = ct.id
-      JOIN tasks t
-        ON ct.task_id = t.id
-      WHERE
-        ct.company_id = ?
-        AND td.is_final_license = 1
-      ORDER BY td.uploaded_at DESC
-      `,
-      [req.user.company_id],
-      (err, rows) => {
-        if (err) {
-          console.log(err);
-
-          return res.status(500).json({
-            success: false,
-            message: "Failed to fetch licenses",
-          });
+router.get("/licenses", authMiddleware, async (req, res) => {
+  try {
+    const licenses = await prisma.taskDocument.findMany({
+      where: {
+        is_final_license: 1,
+        companyTask: {
+          company_id: req.user.company_id
         }
-
-        res.json({
-          success: true,
-          licenses: rows,
-        });
+      },
+      orderBy: { uploaded_at: 'desc' },
+      include: {
+        companyTask: {
+          include: {
+            task: {
+              select: { title: true }
+            }
+          }
+        }
       }
-    );
+    });
+
+    const formattedLicenses = licenses.map(l => ({
+      id: l.id,
+      file_name: l.file_name,
+      file_url: l.file_url,
+      uploaded_at: l.uploaded_at,
+      license_name: l.companyTask?.task?.title
+    }));
+
+    res.json({
+      success: true,
+      licenses: formattedLicenses
+    });
+
+  } catch (error) {
+    console.log(error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch licenses"
+    });
   }
-);
+});
 
 // GET BY ID
-router.get(
-  "/:id",
-  authMiddleware,
-  checkOwnership,
-  getCompanyById
-);
+router.get("/:id", authMiddleware, checkOwnership, getCompanyById);
 
 // Mark all notifications as read
-router.put(
-  "/notifications/read",
-  authMiddleware,
-  (req, res) => {
-    db.run(
-      `
-      UPDATE notifications
-      SET is_read = 1
-      WHERE user_id = ?
-      `,
-      [req.user.id],
-      function (err) {
-        if (err) {
-          return res.status(500).json({
-            success: false,
-            message: "Database error",
-          });
-        }
+router.put("/notifications/read", authMiddleware, async (req, res) => {
+  try {
+    await prisma.notification.updateMany({
+      where: { user_id: req.user.id },
+      data: { is_read: 1 }
+    });
 
-        return res.json({
-          success: true,
-        });
-      }
-    );
+    res.json({ success: true });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Database error"
+    });
   }
-);
+});
 
 // GET UNREAD NOTIFICATIONS COUNT
-router.get(
-  "/notifications/unread-count",
-  authMiddleware,
-  (req, res) => {
-    db.get(
-      `
-      SELECT COUNT(*) AS count
-      FROM notifications
-      WHERE user_id = ?
-      AND is_read = 0
-      `,
-      [req.user.id],
-      (err, row) => {
-        if (err) {
-          return res.status(500).json({
-            success: false,
-          });
-        }
-
-        res.json({
-          success: true,
-          count: row.count,
-        });
+router.get("/notifications/unread-count", authMiddleware, async (req, res) => {
+  try {
+    const count = await prisma.notification.count({
+      where: {
+        user_id: req.user.id,
+        is_read: 0
       }
-    );
+    });
+
+    res.json({
+      success: true,
+      count
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false
+    });
   }
-);
+});
 
 module.exports = router;

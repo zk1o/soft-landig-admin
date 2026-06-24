@@ -1,0 +1,205 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id         Int       @id @default(autoincrement())
+  name       String
+  email      String    @unique
+  password   String
+  role       String
+  company_id Int?
+  status     String?   @default("ACTIVE")
+  created_at DateTime? @default(now())
+
+  company            Company?  @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  assigned_companies Company[] @relation(name: "CompanyAssignedEmployee")
+
+  @@map("users")
+}
+
+model Company {
+  id                   Int       @id @default(autoincrement())
+  name                 String
+  manager_name         String
+  country              String
+  sector_id            Int
+  description          String?
+  logo_url             String?
+  branches_count       Int?
+  phone                String?
+  email                String?
+  assigned_employee_id Int?
+  status               String    @default("PENDING")
+  created_at           DateTime? @default(now())
+
+  sector            Sector         @relation(fields: [sector_id], references: [id])
+  assigned_employee User?          @relation(fields: [assigned_employee_id], references: [id], name: "CompanyAssignedEmployee")
+  users             User[]
+  companyStages     CompanyStage[]
+  companyTasks      CompanyTask[]
+  notifications     Notification[]
+
+  @@map("companies")
+}
+
+model Founder {
+  id         Int     @id @default(autoincrement())
+  company_id Int?
+  full_name  String
+
+  @@map("founders")
+}
+
+model Sector {
+  id      Int     @id @default(autoincrement())
+  name_en String?
+  name_ar String?
+
+  tasks     Task[]
+  companies Company[]
+
+  @@map("sectors")
+}
+
+model Stage {
+  id               Int     @id @default(autoincrement())
+  name             String
+  stage_order      Int
+  weight           Int?    @default(25)
+  is_active        Int?    @default(1)
+
+  description      String?
+  workflow_status  String?
+
+  name_ar          String?
+  description_ar   String?
+
+  companyStages CompanyStage[]
+  tasks         Task[]
+
+  @@map("stages")
+}
+
+model Task {
+  id             Int     @id @default(autoincrement())
+  stage_id       Int
+  sector_id      Int
+
+  title          String
+  description    String?
+
+  required       Int?    @default(1)
+  task_order     Int?    @default(1)
+  is_active      Int?    @default(1)
+
+  task_type      String?
+  is_global      Int?    @default(0)
+
+  title_ar       String?
+  description_ar String?
+
+  stage  Stage  @relation(fields: [stage_id], references: [id], onDelete: Cascade)
+  sector Sector @relation(fields: [sector_id], references: [id])
+
+  companyTasks CompanyTask[]
+
+  @@map("tasks")
+}
+
+model CompanyStage {
+  id           Int       @id @default(autoincrement())
+  company_id   Int
+  stage_id     Int
+  status       String?   @default("LOCKED")
+  progress     Int?      @default(0)
+  started_at   DateTime?
+  completed_at DateTime?
+
+  company Company @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  stage   Stage   @relation(fields: [stage_id], references: [id], onDelete: Cascade)
+
+  companyTasks CompanyTask[]
+
+  @@map("company_stages")
+}
+
+model CompanyTask {
+  id                   Int       @id @default(autoincrement())
+  company_id           Int
+  task_id              Int
+  company_stage_id     Int
+  status               String?   @default("PENDING")
+  requires_documents   Int?      @default(1)
+  requires_license     Int?      @default(0)
+  assigned_employee_id Int?
+  admin_note           String?
+  completed_at         DateTime?
+
+  company      Company      @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  task         Task         @relation(fields: [task_id], references: [id], onDelete: Cascade)
+  companyStage CompanyStage @relation(fields: [company_stage_id], references: [id], onDelete: Cascade)
+
+  @@map("company_tasks")
+}
+
+model TaskRequiredDocument {
+  id               Int     @id @default(autoincrement())
+  task_id          Int
+  document_name    String
+  document_name_ar String?
+  is_required      Int?    @default(1)
+
+  @@map("task_required_documents")
+}
+
+model TaskDocument {
+  id                     Int       @id @default(autoincrement())
+  company_task_id        Int
+  file_name              String
+  file_url               String
+  status                 String?   @default("PENDING")
+  uploaded_by            Int?
+  uploaded_at            DateTime? @default(now())
+  reviewed_by            Int?
+  reviewed_at            DateTime?
+  rejection_reason       String?
+  required_document_name String?
+
+  @@map("task_documents")
+}
+
+model OtpRequest {
+  id           Int       @id @default(autoincrement())
+  email        String
+  otp          String
+  type         String
+  payload      String?
+  expires_at   DateTime
+  resend_after DateTime
+  created_at   DateTime? @default(now())
+
+  @@map("otp_requests")
+}
+
+model Notification {
+  id                 Int       @id @default(autoincrement())
+  user_id            Int
+  message            String
+  type               String?   @default("INFO")
+  related_company_id Int?
+  is_read            Int?      @default(0)
+  created_at         DateTime? @default(now())
+
+  related_company Company? @relation(fields: [related_company_id], references: [id])
+
+  @@map("notifications")
+}

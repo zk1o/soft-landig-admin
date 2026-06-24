@@ -1,502 +1,324 @@
 const express = require('express');
 const router = express.Router();
-const db = require('../db');
+const prisma = require('../../prisma/prisma');
 
 // GET ALL TASKS
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
+  try {
+    const { stage_id, sector_id } = req.query;
 
-  const { stage_id, sector_id } = req.query;
+    const tasks = await prisma.task.findMany({
+      where: {
+        ...(stage_id && { stage_id: parseInt(stage_id) }),
+        ...(sector_id && { sector_id: parseInt(sector_id) })
+      },
+      orderBy: [
+        { stage_id: 'asc' },
+        { task_order: 'asc' }
+      ],
+      include: {
+        stage: {
+          select: {
+            name: true,
+            name_ar: true
+          }
+        },
+        sector: {
+          select: {
+            name_en: true,
+            name_ar: true
+          }
+        }
+      }
+    });
 
-  let query = `
-SELECT
-  t.*,
-  s.name AS stage_name,
-  s.name_ar AS stage_name_ar,
-  sec.name_en AS sector_name,
-  sec.name_ar AS sector_name_ar
-FROM tasks t
-LEFT JOIN stages s
-  ON t.stage_id = s.id
-LEFT JOIN sectors sec
-  ON t.sector_id = sec.id
-WHERE 1 = 1
-  `;
+    const formattedTasks = tasks.map(t => ({
+      id: t.id,
+      stage_id: t.stage_id,
+      sector_id: t.sector_id,
+      title: t.title,
+      title_ar: t.title_ar,
+      description: t.description,
+      description_ar: t.description_ar,
+      required: t.required,
+      task_order: t.task_order,
+      is_active: t.is_active,
+      task_type: t.task_type,
+      is_global: t.is_global,
+      stage_name: t.stage?.name,
+      stage_name_ar: t.stage?.name_ar,
+      sector_name: t.sector?.name_en,
+      sector_name_ar: t.sector?.name_ar
+    }));
 
-  const params = [];
+    res.json({
+      success: true,
+      tasks: formattedTasks
+    });
 
-  if (stage_id) {
-    query += ' AND t.stage_id = ?';
-    params.push(stage_id);
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: 'Error fetching tasks'
+    });
   }
+});
 
-  if (sector_id) {
-    query += ' AND t.sector_id = ?';
-    params.push(sector_id);
-  }
+// CREATE TASK
+router.post('/', async (req, res) => {
+  try {
+    const {
+      stage_id,
+      sector_id,
+      title,
+      title_ar,
+      description,
+      description_ar,
+      required,
+      task_type,
+      is_global
+    } = req.body;
 
-  query += `
-    ORDER BY
-      t.stage_id,
-      t.task_order
-  `;
+    const lastTask = await prisma.task.findFirst({
+      where: {
+        stage_id: parseInt(stage_id),
+        sector_id: parseInt(sector_id)
+      },
+      orderBy: {
+        task_order: 'desc'
+      }
+    });
 
-  db.all(query, params, (err, rows) => {
+    const nextOrder = (lastTask?.task_order || 0) + 1;
 
-    if (err) {
-      console.log(err);
+    const newTask = await prisma.task.create({
+      data: {
+        title,
+        title_ar: title_ar || null,
+        description: description || null,
+        description_ar: description_ar || null,
+        required: required ? 1 : 0,
+        task_order: nextOrder,
+        is_active: 1,
+        task_type: task_type || null,
+        is_global: is_global || 0,
+        stage: {
+          connect: { id: parseInt(stage_id) }
+        },
+        sector: {
+          connect: { id: parseInt(sector_id) }
+        }
+      }
+    });
 
-      return res.status(500).json({
-        success: false,
-        message: 'Error fetching tasks'
+    const companies = await prisma.company.findMany({
+      where: Number(sector_id) === 5
+        ? {}
+        : { sector_id: parseInt(sector_id) }
+    });
+
+    for (const company of companies) {
+      const companyStage = await prisma.companyStage.findFirst({
+        where: {
+          company_id: company.id,
+          stage_id: parseInt(stage_id)
+        }
+      });
+
+      if (!companyStage) continue;
+
+      const existingTask = await prisma.companyTask.findFirst({
+        where: {
+          company_id: company.id,
+          task_id: newTask.id
+        }
+      });
+
+      if (existingTask) continue;
+
+      await prisma.companyTask.create({
+        data: {
+          company_id: company.id,
+          task_id: newTask.id,
+          company_stage_id: companyStage.id,
+          status: 'PENDING'
+        }
+      });
+    }
+
+    const docs = req.body.documents || [];
+
+    if (docs.length > 0) {
+      await prisma.taskRequiredDocument.createMany({
+        data: docs.map(doc => ({
+          task_id: newTask.id,
+          document_name: doc,
+          is_required: 1
+        }))
       });
     }
 
     res.json({
       success: true,
-      tasks: rows
+      id: newTask.id
     });
 
-  });
-
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: 'Error creating task'
+    });
+  }
 });
 
-// CREATE TASK
-router.post('/', (req, res) => {
+// UPDATE TASK
+// UPDATE TASK
+router.put('/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const taskId = parseInt(id);
 
-const {
-  stage_id,
-  sector_id,
-  title,
-  title_ar,
-  description,
-  description_ar,
-  required,
-  task_type,
-  is_global
-} = req.body;
+    const {
+      stage_id,
+      sector_id,
+      title,
+      title_ar,
+      description,
+      description_ar,
+      required,
+      task_type,
+      is_global
+    } = req.body;
 
-  db.get(
-    `
-    SELECT MAX(task_order) AS maxOrder
-    FROM tasks
-    WHERE stage_id = ?
-    AND sector_id = ?
-    `,
-    [stage_id, sector_id],
-    (err, row) => {
+    console.log('UPDATE REQUEST', { stage_id, sector_id, title });
 
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          message: 'Error reading task order'
-        });
-      }
+    // بناء data object ديناميكياً
+    const updateData = {
+      title,
+      title_ar: title_ar || null,
+      description: description || null,
+      description_ar: description_ar || null,
+      required: required !== undefined ? (required ? 1 : 0) : undefined,
+      task_type: task_type !== undefined ? task_type : undefined,
+      is_global: is_global !== undefined ? is_global : undefined,
+    };
 
-      const nextOrder = (row?.maxOrder || 0) + 1;
-
-      db.run(
-        `
-INSERT INTO tasks
-(
-  stage_id,
-  sector_id,
-  title,
-  title_ar,
-  description,
-  description_ar,
-  required,
-  task_order,
-  is_active,
-  task_type,
-  is_global
-)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-[
-  stage_id,
-  sector_id,
-  title,
-  title_ar,
-  description,
-  description_ar,
-  required ? 1 : 0,
-  nextOrder,
-  1,
-  task_type,
-  is_global
-],
-        function(err) {
-
-          if (err) {
-
-            console.log(err);
-
-            return res.status(500).json({
-              success: false,
-              message: 'Error creating task'
-            });
-
-          }
-
-const taskId = this.lastID;
-
-const companiesQuery =
-  Number(sector_id) === 5
-    ? `
-      SELECT *
-      FROM companies
-    `
-    : `
-      SELECT *
-      FROM companies
-      WHERE sector_id = ?
-    `;
-
-const companiesParams =
-  Number(sector_id) === 5
-    ? []
-    : [sector_id];
-
-db.all(
-  companiesQuery,
-  companiesParams,
-  (err, companies) => {
-
-    if (err) {
-      console.log(err);
-      return;
+    // إضافة stage فقط لو موجود stage_id
+    if (stage_id !== undefined) {
+      updateData.stage = {
+        connect: { id: parseInt(stage_id) }
+      };
     }
 
-    companies.forEach((company) => {
+    // إضافة sector فقط لو موجود sector_id
+    if (sector_id !== undefined) {
+      updateData.sector = {
+        connect: { id: parseInt(sector_id) }
+      };
+    }
 
-    db.get(
-      `
-      SELECT *
-      FROM company_stages
-      WHERE company_id = ?
-      AND stage_id = ?
-      `,
-      [company.id, stage_id],
+    // إزالة undefined values
+    Object.keys(updateData).forEach(key => {
+      if (updateData[key] === undefined) {
+        delete updateData[key];
+      }
+    });
 
-      (err, companyStage) => {
+    await prisma.task.update({
+      where: { id: taskId },
+      data: updateData
+    });
 
-        if (err || !companyStage) {
-          return;
+    console.log('TASK UPDATED', id, stage_id, sector_id);
+
+    // باقي الكود نفسه...
+    // Delete old company tasks
+    await prisma.companyTask.deleteMany({
+      where: { task_id: taskId }
+    });
+
+    console.log('OLD COMPANY TASKS DELETED');
+
+    // إذا ما في stage_id أو sector_id، نحتاج نجيبهم من Task
+    const updatedTask = await prisma.task.findUnique({
+      where: { id: taskId },
+      select: { stage_id: true, sector_id: true }
+    });
+
+    const finalStageId = stage_id !== undefined ? parseInt(stage_id) : updatedTask.stage_id;
+    const finalSectorId = sector_id !== undefined ? parseInt(sector_id) : updatedTask.sector_id;
+
+    const companies = await prisma.company.findMany({
+      where: Number(finalSectorId) === 5
+        ? {}
+        : { sector_id: finalSectorId }
+    });
+
+    console.log('MATCHING COMPANIES', companies.length);
+
+    for (const company of companies) {
+      const companyStage = await prisma.companyStage.findFirst({
+        where: {
+          company_id: company.id,
+          stage_id: finalStageId
         }
-
-        db.get(
-          `
-          SELECT *
-          FROM company_tasks
-          WHERE company_id = ?
-          AND task_id = ?
-          `,
-          [company.id, taskId],
-
-          (err, existingTask) => {
-
-            if (existingTask) {
-              return;
-            }
-
-            db.run(
-              `
-              INSERT INTO company_tasks
-              (
-                company_id,
-                task_id,
-                company_stage_id,
-                status
-              )
-              VALUES (?, ?, ?, 'PENDING')
-              `,
-              [
-                company.id,
-                taskId,
-                companyStage.id
-              ]
-            );
-
-          }
-        );
-
-      }
-    );
-
-  });
-
-}
-);
-const docs = req.body.documents || [];
-
-if (docs.length === 0) {
-
-  return res.json({
-    success: true,
-    id: taskId
-  });
-
-}
-
-const stmt = db.prepare(`
-INSERT INTO task_required_documents
-(task_id, document_name, is_required)
-VALUES (?, ?, 1)
-`);
-
-docs.forEach((doc) => {
-  stmt.run(taskId, doc);
-});
-
-stmt.finalize();
-
-res.json({
-  success: true,
-  id: taskId
-});
-
-        }
-      );
-
-    }
-  );
-
-});
-
-router.put('/:id', (req, res) => {
-
-  const { id } = req.params;
-
-const {
-  stage_id,
-  sector_id,
-  title,
-  title_ar,
-  description,
-  description_ar,
-  required,
-  task_type,
-  is_global
-} = req.body;
-
-  console.log(
-  'UPDATE REQUEST',
-  {
-    stage_id,
-    sector_id,
-    title
-  }
-);
-  db.run(
-    `
-    UPDATE tasks
-SET
-  stage_id = ?,
-  sector_id = ?,
-  title = ?,
-  title_ar = ?,
-  description = ?,
-  description_ar = ?,
-  required = ?,
-  task_type = ?,
-  is_global = ?
-    WHERE id = ?
-    `,
-[
-  stage_id,
-  sector_id,
-  title,
-  title_ar,
-  description,
-  description_ar,
-  required ? 1 : 0,
-  task_type,
-  is_global,
-  id
-],
-    function(err) {
-
-      if (err) {
-
-        console.log(err);
-
-        return res.status(500).json({
-          success: false,
-          message: 'Error updating task'
-        });
-
-      }
-
-      console.log(
-        'TASK UPDATED',
-        id,
-        stage_id,
-        sector_id
-      );
-      db.run(
-  `
-  DELETE FROM company_tasks
-  WHERE task_id = ?
-  `,
-  [id],
-  (err) => {
-
-    if (err) {
-      console.log(err);
-    }
-
-    console.log(
-      'OLD COMPANY TASKS DELETED'
-    );
-    console.log(
-  'SECTOR ID TYPE:',
-  sector_id,
-  typeof sector_id
-);
-const companiesQuery =
-  Number(sector_id) === 5
-    ? `
-      SELECT *
-      FROM companies
-    `
-    : `
-      SELECT *
-      FROM companies
-      WHERE sector_id = ?
-    `;
-
-const companiesParams =
-  Number(sector_id) === 5
-    ? []
-    : [sector_id];
-
-db.all(
-  companiesQuery,
-  companiesParams,
-  (err, companies) => {
-
-    if (err) {
-      console.log(err);
-      return;
-    }
-
-    console.log(
-      'MATCHING COMPANIES',
-      companies.length
-    );
-companies.forEach((company) => {
-
-  db.get(
-    `
-    SELECT *
-    FROM company_stages
-    WHERE company_id = ?
-    AND stage_id = ?
-    `,
-    [company.id, stage_id],
-
-    (err, companyStage) => {
-
-      if (err || !companyStage) {
-        return;
-      }
-
-      db.run(
-        `
-        INSERT INTO company_tasks
-        (
-          company_id,
-          task_id,
-          company_stage_id,
-          status
-        )
-        VALUES (?, ?, ?, 'PENDING')
-        `,
-        [
-          company.id,
-          id,
-          companyStage.id
-        ]
-      );
-
-    }
-  );
-
-});
-  }
-);
-  }
-);
-
-      res.json({
-        success: true
       });
 
-    }
-  );
+      if (!companyStage) continue;
 
+      await prisma.companyTask.create({
+        data: {
+          company_id: company.id,
+          task_id: taskId,
+          company_stage_id: companyStage.id,
+          status: 'PENDING'
+        }
+      });
+    }
+
+    res.json({
+      success: true
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: 'Error updating task'
+    });
+  }
 });
 
 // DELETE TASK
-router.delete('/:id', (req, res) => {
+router.delete('/:id', async (req, res) => {
+  try {
+    const taskId = parseInt(req.params.id);
 
-  const { id } = req.params;
+    await prisma.companyTask.deleteMany({
+      where: { task_id: taskId }
+    });
 
-  db.run(
-    `
-    DELETE FROM company_tasks
-    WHERE task_id = ?
-    `,
-    [id],
-    (err) => {
+    await prisma.taskRequiredDocument.deleteMany({
+      where: { task_id: taskId }
+    });
 
-      if (err) {
-        console.log(err);
-      }
+    await prisma.task.delete({
+      where: { id: taskId }
+    });
 
-      db.run(
-        `
-        DELETE FROM task_required_documents
-        WHERE task_id = ?
-        `,
-        [id],
-        (err) => {
+    res.json({
+      success: true
+    });
 
-          if (err) {
-            console.log(err);
-          }
-
-          db.run(
-            `
-            DELETE FROM tasks
-            WHERE id = ?
-            `,
-            [id],
-            function(err) {
-
-              if (err) {
-
-                console.log(err);
-
-                return res.status(500).json({
-                  success: false,
-                  message: 'Error deleting task'
-                });
-
-              }
-
-              res.json({
-                success: true
-              });
-
-            }
-          );
-
-        }
-      );
-
-    }
-  );
-
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      success: false,
+      message: 'Error deleting task'
+    });
+  }
 });
+
 module.exports = router;
